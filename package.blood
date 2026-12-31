@@ -1,0 +1,6 @@
+Package {
+    name: "actions_view"
+    version: "0.1.0"
+    deps: [Dep { name: "yaml", source: .Blood }]
+    ffi: Ffi { symbols: ["simulate"] }
+}

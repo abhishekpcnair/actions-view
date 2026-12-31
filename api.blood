@@ -1,0 +1,140 @@
+/// The one door between the page and the simulator: JSON in, JSON out.
+namespace actions_view
+
+struct Out { bytes: std.bytes.Bytes, first: bool = true }
+
+priv fn Out.comma(mut out: Out) {
+    if !out.first { out.bytes.push_byte(',') }
+    out.first = false
+}
+
+priv fn Out.key(mut out: Out, k: str) {
+    out.comma()
+    std.json.push_str(mut out.bytes, k)
+    out.bytes.push_byte(':')
+}
+
+priv fn Out.text(mut out: Out, k: str, v: str) {
+    out.key(k)
+    std.json.push_str(mut out.bytes, v)
+}
+
+priv fn Out.flag(mut out: Out, k: str, v: bool) {
+    out.key(k)
+    out.bytes.push_str(if v { "true" } else { "false" })
+}
+
+priv fn Out.number(mut out: Out, k: str, v: u64) {
+    out.key(k)
+    out.bytes.push_u64(v)
+}
+
+priv fn Out.list(mut out: Out, k: str, v: Vec<str>) {
+    out.key(k)
+    out.bytes.push_byte('[')
+    for i in 0..v.len() {
+        if i > 0 { out.bytes.push_byte(',') }
+        std.json.push_str(mut out.bytes, v[i])
+    }
+    out.bytes.push_byte(']')
+}
+
+priv fn Out.open(mut out: Out, mark: u8) {
+    out.bytes.push_byte(mark)
+    out.first = true
+}
+
+priv fn Out.close(mut out: Out, mark: u8) {
+    out.bytes.push_byte(mark)
+    out.first = false
+}
+
+priv fn state_word(t: actions_view.glob.Answer) -> str { match t { .Yes => "yes", .No => "no", .Maybe => "unknown" } }
+
+priv fn write(plan: actions_view.plan.Plan) -> std.bytes.Bytes {
+    let out = Out { bytes: std.bytes.Bytes.new() }
+    out.open('{')
+    out.text("error", plan.error)
+    out.text("name", plan.name)
+    out.text("starts", state_word(plan.verdict.state))
+    out.text("reason", plan.verdict.reason)
+    out.text("doc", plan.verdict.doc)
+    out.list("events", plan.events)
+    out.list("crons", plan.crons)
+    out.list("types", plan.types)
+    out.text("usual", plan.usual)
+    out.list("watched", plan.watched)
+    out.key("inputs")
+    out.open('[')
+    for i in plan.inputs {
+        out.comma()
+        out.open('{')
+        out.text("name", i.name)
+        out.text("type", i.kind)
+        out.text("default", i.default)
+        out.flag("required", i.required)
+        out.text("about", i.about)
+        out.list("options", i.options)
+        out.close('}')
+    }
+    out.close(']')
+    out.key("jobs")
+    out.open('[')
+    for job in plan.jobs {
+        out.comma()
+        out.open('{')
+        out.text("id", job.id)
+        out.text("path", job.path)
+        out.text("parent", job.parent)
+        out.text("file", job.file)
+        out.flag("opened", job.opened)
+        out.text("title", job.title)
+        out.text("state", job.state)
+        out.text("reason", job.reason)
+        out.text("doc", job.doc)
+        out.text("condition", job.condition)
+        out.list("needs", job.needs)
+        out.list("missing", job.missing)
+        out.list("notes", job.notes)
+        out.number("depth", job.depth)
+        out.flag("matrix", job.has_matrix)
+        out.flag("legs_known", job.legs.known)
+        out.text("legs_why", job.legs.why)
+        out.list("legs", job.legs.labels)
+        out.key("steps")
+        out.open('[')
+        for step in job.steps {
+            out.comma()
+            out.open('{')
+            out.text("name", step.name)
+            out.text("state", step.state)
+            out.text("reason", step.reason)
+            out.text("doc", step.doc)
+            out.list("missing", step.missing)
+            out.close('}')
+        }
+        out.close(']')
+        out.close('}')
+    }
+    out.close(']')
+    out.close('}')
+    out.bytes
+}
+
+pub fn answer(input: [u8]) -> std.bytes.Bytes {
+    let request = actions_view.request.parse(input) catch { std.json.Bad { .. } => actions_view.request.Request { workflow: "" } }
+    write(actions_view.plan.make(request))
+}
+
+/// Writes the answer into `out` and returns its full length. When that is more than `out` holds,
+/// nothing is written and the page calls again with a larger buffer.
+@export("simulate")
+pub fn simulate(input: [u8], mut out: [u8]) -> u32 {
+    let b = answer(input)
+    let n = b.len()
+    if n <= out.len() {
+        let v = b.view_of()
+        for i in 0..n { out[i] = v[i] }
+    }
+    n.to_u32()
+}

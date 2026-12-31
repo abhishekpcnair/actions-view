@@ -1,0 +1,256 @@
+/// Turns `strategy.matrix` into the list of jobs it creates.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrix
+namespace actions_view.matrix
+
+const MAX_JOBS: u64 = 256
+/// Stops a pasted matrix from exploding before `exclude` had a chance to shrink it.
+const MAX_COMBOS: u64 = 4096
+/// An alias may contain itself or repeat a big list many times, so reading has a limit.
+const MAX_VALUES: u64 = 20_000
+const MAX_DEPTH: u64 = 40
+
+/// `labels` and `cells` have one entry per job. `known` is false when the number of jobs cannot be worked out; `why` says so in plain words.
+pub struct Legs { known: bool, why: str = "", labels: Vec<str> = [], cells: Vec<Vec<actions_view.context.Given>> = [], missing: Vec<str> = [], invalid: bool = false }
+
+struct Cell { key: str, value: std.json.Value, original: bool }
+
+struct Combo { cells: Vec<Cell>, original: bool }
+
+/// Notes collected while reading values: an unresolved `${{ }}` keeps its text as a stand-in.
+struct Notes { open: bool = false, missing: Vec<str> = [], count: u64 = 0, too_big: bool = false }
+
+priv fn unknown(why: str, missing: Vec<str>) -> Legs { Legs { known: false, why: why.clone(), missing: missing.clone() } }
+
+priv fn invalid(why: str) -> Legs { Legs { known: false, why: why.clone(), invalid: true } }
+
+priv fn open_text(mut notes: Notes, s: str, missing: Vec<str>) -> std.json.Value {
+    notes.open = true
+    for m in missing { if !notes.missing.contains(m) { notes.missing.push(m.clone()) } }
+    .Str(s.clone())
+}
+
+priv fn scalar(document: yaml.Doc, id: yaml.NodeId, context: actions_view.context.Scope, mut notes: Notes) -> std.json.Value {
+    let s = actions_view.node.text(document, id)
+    match actions_view.expr.shape(s) {
+        .Mixed => { return open_text(mut notes, s, []) }
+        .Whole(inner) => {
+            let reader = actions_view.expr.Reader { src: inner.clone() }
+            let e = actions_view.expr.evaluate(mut reader, context) catch { actions_view.expr.Bad { .. } => { return open_text(mut notes, s, []) } }
+            return match e.value {
+                .Null => .Null,
+                .Bool(b) => .Bool(b),
+                .Num(x) => std.json.Value.from_f64(x),
+                .Str(t) => .Str(t.clone()),
+                .Json(v) => v.clone(),
+                .Unknown => open_text(mut notes, s, e.missing),
+            }
+        }
+        .Plain => {}
+    }
+    if document.scalar_style(id) != yaml.ScalarStyle.Plain { return .Str(move s) }
+    if document.is_null(id) { return .Null }
+    if document.as_bool(id) is .Some(b) { return .Bool(b) }
+    if document.as_i64(id) is .Some(x) { return std.json.Value.from_i64(x) }
+    if document.as_f64(id) is .Some(x) { return std.json.Value.from_f64(x) }
+    .Str(move s)
+}
+
+priv fn value(document: yaml.Doc, id: yaml.NodeId, context: actions_view.context.Scope, mut notes: Notes, depth: u64) -> std.json.Value {
+    notes.count += 1
+    if notes.too_big || notes.count > MAX_VALUES || depth > MAX_DEPTH {
+        notes.too_big = true
+        return .Null
+    }
+    if actions_view.node.is_map(document, id) {
+        let o = std.json.object()
+        for e in actions_view.node.entries(document, id) { o.push(e.key, value(document, e.node, context, mut notes, depth + 1)) }
+        return std.json.ObjectBuilder.finish(move o)
+    }
+    if actions_view.node.is_seq(document, id) {
+        let items: buf<std.json.Value> = std.buf.new()
+        for k in actions_view.node.children(document, id) { items.push(value(document, actions_view.node.real(document, k), context, mut notes, depth + 1)) }
+        return .List(move items)
+    }
+    scalar(document, id, context, mut notes)
+}
+
+priv fn label(v: std.json.Value) -> str {
+    if actions_view.expr.as_text(actions_view.context.from_json(v)) is .Some(s) { return s }
+    let parts: Vec<str> = []
+    match v {
+        .List(items) => { for i in 0..items.len() { parts.push(label(items[i])) } }
+        .Object { values, .. } => { for i in 0..values.len() { parts.push(label(values[i])) } }
+        _ => {}
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if (a.is_array() || a.is_object()) || (b.is_array() || b.is_object()) { return a.encode() == b.encode() }
+    actions_view.expr.equal(actions_view.context.from_json(a), actions_view.context.from_json(b)) == .Yes
+}
+
+priv fn position(combo: Combo, key: str) -> Option<u64> {
+    for i in 0..combo.cells.len() {
+        if std.text.eq_ignore_ascii_case(combo.cells[i].key, key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Every key in the entry must match for the combination to be dropped.
+priv fn excluded(combo: Combo, keys: Vec<str>, entry: std.json.Value) -> bool {
+    for k in keys {
+        let .Some(i) = position(combo, k) else { return false }
+        if entry.get_view(k) is .Some(v) {
+            if !same(combo.cells[i].value, v) { return false }
+        }
+    }
+    true
+}
+
+/// An include entry may extend a combination only if it leaves the original values alone.
+priv fn can_extend(combo: Combo, keys: Vec<str>, entry: std.json.Value) -> bool {
+    if !combo.original { return false }
+    for k in keys {
+        if position(combo, k) is .Some(i) {
+            if combo.cells[i].original {
+                if entry.get_view(k) is .Some(v) {
+                    if !same(combo.cells[i].value, v) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+/// The values as `matrix.<name>` sees them. A value that still holds an expression is unknown.
+priv fn givens(combo: Combo) -> Vec<actions_view.context.Given> {
+    let out: Vec<actions_view.context.Given> = []
+    for cell in combo.cells {
+        let open = cell.value.encode().contains("$${{")
+        out.push(actions_view.context.Given { name: cell.key.clone(), value: if open { .Unknown } else { actions_view.context.from_json(cell.value) } })
+    }
+    out
+}
+
+priv fn expand(m: std.json.Value) -> Legs {
+    if !m.is_object() { return invalid("The matrix is not a set of named lists.") }
+    let combos: Vec<Combo> = []
+    let has_vectors = false
+    for k in keys_of(m) {
+        if k == "include" || k == "exclude" { continue }
+        let .Some(list) = m.get_view(k) else { continue }
+        if !list.is_array() { return unknown("The matrix entry `$k` is not a list.", []) }
+        if list.len() == 0 { return invalid("The matrix list `$k` is empty, and GitHub fails a matrix without values.") }
+        if !has_vectors { combos.push(Combo { cells: [], original: true }) }
+        has_vectors = true
+        if combos.len() * list.len() > MAX_COMBOS { return unknown("The matrix is too large for this simulator to expand.", []) }
+        let next: Vec<Combo> = []
+        for combo in combos {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(v) {
+                    let cells = combo.cells.clone()
+                    cells.push(Cell { key: k.clone(), value: v.to_owned(), original: true })
+                    next.push(Combo { cells: move cells, original: true })
+                }
+            }
+        }
+        combos = move next
+    }
+    if m.get_view("exclude") is .Some(list) {
+        if !list.is_array() { return unknown("`exclude` is not a list.", []) }
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            let keys = keys_of(entry)
+            if keys.len() == 0 { return unknown("An `exclude` entry is empty or not a set of names.", []) }
+            for k in keys {
+                if entry.get_view(k) is .Some(v) {
+                    if v.is_object() || v.is_array() { return unknown("`exclude` compares a nested value, which this simulator does not do.", []) }
+                }
+                if combos.len() > 0 && position(combos[0], k) is .None {
+                    return unknown("`exclude` names `$k`, which is not in the matrix.", [])
+                }
+            }
+            let kept: Vec<Combo> = []
+            for combo in combos { if !excluded(combo, keys, entry) { kept.push(combo.clone()) } }
+            combos = move kept
+        }
+    }
+    if m.get_view("include") is .Some(list) {
+        if !list.is_array() { return unknown("`include` is not a list.", []) }
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            let keys = keys_of(entry)
+            if keys.len() == 0 { return unknown("An `include` entry is empty or not a set of names.", []) }
+            let placed = false
+            for n in 0..combos.len() {
+                if !can_extend(combos[n], keys, entry) { continue }
+                placed = true
+                for k in keys {
+                    let .Some(v) = entry.get_view(k) else { continue }
+                    if position(combos[n], k) is .Some(at) {
+                        if !combos[n].cells[at].original { combos[n].cells[at].value = v.to_owned() }
+                    } else {
+                        combos[n].cells.push(Cell { key: k.clone(), value: v.to_owned(), original: false })
+                    }
+                }
+            }
+            if !placed {
+                let cells: Vec<Cell> = []
+                for k in keys {
+                    if entry.get_view(k) is .Some(v) { cells.push(Cell { key: k.clone(), value: v.to_owned(), original: false }) }
+                }
+                combos.push(Combo { cells: move cells, original: false })
+            }
+        }
+    }
+    if combos.len() == 0 { return invalid("The matrix ends up with no combinations.") }
+    if combos.len() > MAX_JOBS { return invalid("The matrix makes ${combos.len()} jobs, over the GitHub limit of $MAX_JOBS.") }
+    let labels: Vec<str> = []
+    let cells: Vec<Vec<actions_view.context.Given>> = []
+    for combo in combos {
+        let parts: Vec<str> = []
+        for cell in combo.cells {
+            let s = label(cell.value)
+            if !s.is_empty() { parts.push(move s) }
+        }
+        labels.push(std.text.join(parts, ", "))
+        cells.push(givens(combo))
+    }
+    Legs { known: true, labels: move labels, cells: move cells }
+}
+
+/// Reads the matrix node, resolving expressions where the answer is known.
+pub fn read(document: yaml.Doc, id: yaml.NodeId, context: actions_view.context.Scope) -> Legs {
+    if actions_view.node.is_scalar(document, id) {
+        let notes = Notes {}
+        let v = scalar(document, id, context, mut notes)
+        if notes.open { return unknown("The matrix is built while the workflow runs, so its size is unknown.", notes.missing) }
+        return expand(v)
+    }
+    if !actions_view.node.is_map(document, id) { return invalid("The matrix is not a set of named lists.") }
+    // A list that is itself an unresolved expression hides how many entries it has.
+    let edits = false
+    for e in actions_view.node.entries(document, id) {
+        if e.key == "<<" { return unknown("The matrix uses a YAML merge key (`<<`), which this simulator does not read.", []) }
+        if e.key == "include" || e.key == "exclude" { edits = true }
+        if actions_view.node.is_scalar(document, e.node) {
+            let notes = Notes {}
+            let _v = scalar(document, e.node, context, mut notes)
+            if notes.open { return unknown("The matrix list `${e.key}` is built while the workflow runs, so its size is unknown.", notes.missing) }
+        }
+    }
+    let notes = Notes {}
+    let v = value(document, id, context, mut notes, 0)
+    if notes.too_big { return unknown("The matrix is too large for this simulator to read.", []) }
+    if notes.open && edits { return unknown("The matrix mixes unknown values with `include` or `exclude`, so its size is unknown.", notes.missing) }
+    expand(v)
+}

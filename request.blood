@@ -1,0 +1,181 @@
+/// What the person chose on the page: the event and the facts around it.
+namespace actions_view.request
+
+pub struct Pair { key: str, value: str }
+
+pub struct Request {
+    workflow: str
+    event: str = "push"
+    /// `branch` or `tag`; the ref a push, a manual run or a new ref is on.
+    ref_kind: str = "branch"
+    ref_name: str = "main"
+    /// Pull request side.
+    base: str = "main"
+    head: str = "feature"
+    action: str = "synchronize"
+    number: str = "1"
+    merged: bool = false
+    draft: bool = false
+    fork: bool = false
+    labels: Vec<str> = []
+    /// `no_files` says the diff is really empty; a blank list alone means "not told".
+    files: Vec<str> = []
+    no_files: bool = false
+    message: str = ""
+    repository: str = ""
+    actor: str = ""
+    default_branch: str = "main"
+    /// The tag of a release.
+    tag: str = "v1.0.0"
+    prerelease: bool = false
+    /// The schedule that fired, one of those in the file.
+    cron: str = ""
+    /// The workflow that a `workflow_run` event is about. Its branch is `head`.
+    run_name: str = ""
+    conclusion: str = "success"
+    /// The text of a comment, and whether it was left on a pull request.
+    comment: str = ""
+    on_pull: bool = false
+    /// Files behind `uses`, keyed by the text after `uses:`.
+    called: Vec<Pair> = []
+    /// Values for `workflow_dispatch` inputs.
+    inputs: Vec<Pair> = []
+    /// Values the person filled in for things a workflow file cannot tell, keyed by path.
+    known: Vec<Pair> = []
+    /// Jobs by path (`call/inside`) and steps as `job#0`.
+    failed: Vec<str> = []
+}
+
+pub fn find(pairs: Vec<Pair>, key: str) -> Option<str> {
+    for p in pairs {
+        if std.text.eq_ignore_ascii_case(p.key, key) { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+pub fn Request.is_pr(request: Request) -> bool { request.event == "pull_request" || request.event == "pull_request_target" }
+
+/// Reviews carry a pull request too, but `github.base_ref` is only documented for the two above.
+pub fn Request.has_pull(request: Request) -> bool { request.event.starts_with("pull_request") }
+
+/// The ref of the run. `kind` is `branch`, `tag`, `pull`, or empty when it is unknown.
+struct Place { kind: str, name: str }
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+priv fn Request.place(request: Request) -> Place {
+    let .Some(event) = actions_view.event.find(request.event) else { return Place { kind: "", name: "" } }
+    let place = match event.points {
+        .Chosen => Place { kind: request.ref_kind.clone(), name: request.ref_name.clone() },
+        .Default => Place { kind: "branch", name: request.default_branch.clone() },
+        .Tag => Place { kind: "tag", name: request.tag.clone() },
+        .Pull => if request.event == "pull_request" && request.action == "closed" && request.merged {
+            Place { kind: "branch", name: request.base.clone() }
+        } else {
+            Place { kind: "pull", name: request.number.clone() }
+        },
+        // One page of the docs names the default branch, another the base branch.
+        .Target => Place { kind: "branch", name: if request.base == request.default_branch { request.base.clone() } else { "" } },
+        .Open => Place { kind: "", name: "" },
+    }
+    if place.name.is_empty() { place.kind = "" }
+    place
+}
+
+/// Empty when the ref is unknown.
+pub fn Request.full_ref(request: Request) -> str {
+    let place = request.place()
+    match place.kind {
+        "branch" => "refs/heads/${place.name}",
+        "tag" => "refs/tags/${place.name}",
+        "pull" => "refs/pull/${place.name}/merge",
+        _ => "",
+    }
+}
+
+pub fn Request.short_ref(request: Request) -> str {
+    let place = request.place()
+    if place.kind == "pull" { "${place.name}/merge" } else { place.name.clone() }
+}
+
+pub fn Request.ref_type(request: Request) -> str {
+    let place = request.place()
+    if place.kind == "pull" { "branch" } else { place.kind.clone() }
+}
+
+priv fn text(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+
+priv fn list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) {
+        for i in 0..x.len() {
+            if x.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if !s.trim().is_empty() { out.push(s.trim()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Objects arrive as lists of `[key, value]` so their order survives.
+priv fn pairs(v: std.json.Value, key: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if v.get_view(key) is .Some(x) {
+        for i in 0..x.len() {
+            if x.at_view(i) is .Some(item) {
+                let k = ""
+                let s = ""
+                if item.at_view(0) is .Some(a) { k = a.as_str() ?? "" }
+                if item.at_view(1) is .Some(b) { s = b.as_str() ?? "" }
+                if !k.is_empty() { out.push(Pair { key: move k, value: move s }) }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse(json: [u8]) -> Request fails { std.json.Bad } {
+    let v = std.json.Value.parse_bytes(json)?
+    Request {
+        workflow: text(v, "workflow", "")
+        event: text(v, "event", "push")
+        ref_kind: text(v, "ref_kind", "branch")
+        ref_name: text(v, "ref_name", "main")
+        base: text(v, "base", "main")
+        head: text(v, "head", "feature")
+        action: text(v, "action", "synchronize")
+        number: text(v, "number", "1")
+        merged: flag(v, "merged")
+        draft: flag(v, "draft")
+        fork: flag(v, "fork")
+        labels: list(v, "labels")
+        files: list(v, "files")
+        no_files: flag(v, "no_files")
+        message: text(v, "message", "")
+        repository: text(v, "repository", "")
+        actor: text(v, "actor", "")
+        default_branch: text(v, "default_branch", "main")
+        tag: text(v, "tag", "v1.0.0")
+        prerelease: flag(v, "prerelease")
+        cron: text(v, "cron", "")
+        run_name: text(v, "run_name", "")
+        conclusion: text(v, "conclusion", "success")
+        comment: text(v, "comment", "")
+        on_pull: flag(v, "on_pull")
+        called: pairs(v, "called")
+        inputs: pairs(v, "inputs")
+        known: pairs(v, "known")
+        failed: list(v, "failed")
+    }
+}

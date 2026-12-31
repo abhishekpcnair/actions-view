@@ -1,0 +1,85 @@
+namespace actions_view.glob
+
+priv fn yes(p: str, t: str) -> bool { matches(p, t) == .Yes }
+priv fn no(p: str, t: str) -> bool { matches(p, t) == .No }
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#patterns-to-match-branches-and-tags
+test "branch and tag patterns from the cheat sheet" {
+    assert yes("feature/*", "feature/my-branch")
+    assert no("feature/*", "feature/mona/the/octocat")
+    assert yes("feature/**", "feature/beta-a/my-branch")
+    assert yes("feature/**", "feature/your-branch")
+    assert yes("main", "main")
+    assert no("main", "main2")
+    assert yes("*", "releases")
+    assert no("*", "all/the/branches")
+    assert yes("**", "all/the/branches")
+    assert yes("*feature", "mona-feature")
+    assert yes("*feature", "feature")
+    assert yes("*feature", "ver-10-feature")
+    assert yes("v2*", "v2")
+    assert yes("v2*", "v2.9")
+    assert yes("v[12].[0-9]+.[0-9]+", "v1.10.1")
+    assert yes("v[12].[0-9]+.[0-9]+", "v2.0.0")
+    assert no("v[12].[0-9]+.[0-9]+", "v3.0.0")
+    assert no("v[12].[0-9]+.[0-9]+", "v1.x.0")
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#patterns-to-match-file-paths
+test "path patterns from the cheat sheet" {
+    assert yes("*", "README.md")
+    assert no("*", "docs/README.md")
+    assert yes("*.jsx?", "page.js")
+    assert yes("*.jsx?", "page.jsx")
+    assert no("*.jsx?", "page.jsxx")
+    assert yes("**", "all/the/files.md")
+    assert yes("*.js", "app.js")
+    assert no("*.js", "js/index.js")
+    assert yes("**.js", "src/js/app.js")
+    assert yes("docs/*", "docs/README.md")
+    assert no("docs/*", "docs/mona/octocat.txt")
+    assert yes("docs/**", "docs/mona/octocat.txt")
+    assert yes("docs/**/*.md", "docs/README.md")
+    assert yes("docs/**/*.md", "docs/a/markdown/file.md")
+    assert yes("**/docs/**", "docs/hello.md")
+    assert yes("**/docs/**", "space/docs/plan/space.doc")
+    assert yes("**/README.md", "README.md")
+    assert yes("**/README.md", "js/README.md")
+    assert no("**/README.md", "xREADME.md")
+    assert yes("**/*src/**", "a/src/app.js")
+    assert yes("**/*src/**", "my-src/code/js/app.js")
+    assert yes("**/*-post.md", "my-post.md")
+    assert yes("**/*-post.md", "path/their-post.md")
+    assert yes("**/migrate-*.sql", "migrate-10909.sql")
+    assert yes("**/migrate-*.sql", "db/sept/migrate-v1.sql")
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#patterns-to-match-file-paths
+test "a later pattern overrides an earlier one" {
+    let two: Vec<str> = ["*.md", "!README.md"]
+    assert check_list(two, "hello.md").state == .Yes
+    assert check_list(two, "README.md").state == .No
+    assert check_list(two, "docs/hello.md").state == .No
+    let three: Vec<str> = ["*.md", "!README.md", "README*"]
+    assert check_list(three, "README.md").state == .Yes
+    assert check_list(three, "README.doc").state == .Yes
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpull_requestpull_request_targetbranchesbranches-ignore
+test "a backslash makes a special character literal" {
+    assert yes("fix\\*", "fix*")
+    assert no("fix\\*", "fixed")
+}
+
+test "unsupported syntax is unknown, not a guess" {
+    assert matches("a**?", "aa") == .Maybe
+    assert matches("[!a]", "b") == .Maybe
+    assert matches("[ab", "a") == .Maybe
+    assert matches("+a", "a") == .Maybe
+    let l: Vec<str> = ["main", "[^a]"]
+    assert check_list(l, "main").state == .Maybe
+}
+
+test "long star runs stay cheap" {
+    assert no("*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

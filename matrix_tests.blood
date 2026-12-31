@@ -1,0 +1,77 @@
+namespace actions_view.matrix
+
+priv fn read_text(yml: str) -> Legs {
+    let d = yaml.parse(yml) catch { yaml.Error { .. } => { return invalid("yaml") } }
+    let .Some(root) = d.root_id() else { return invalid("root") }
+    let c = actions_view.context.Scope {
+        request: actions_view.request.Request { workflow: "", known: [actions_view.request.Pair { key: "vars.list", value: "[1,2]" }] }
+        inputs: []
+        needs: []
+    }
+    read(d, root, c)
+}
+
+priv fn show(yml: str) -> str {
+    let l = read_text(yml)
+    if l.invalid { return "invalid" }
+    if !l.known { return "unknown" }
+    std.text.join(l.labels, " | ")
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#using-a-multi-dimensional-matrix
+test "every combination, first variable first" {
+    assert show("version: [10, 12, 14]") == "10 | 12 | 14"
+    assert show("os: [a, b]\nv: [1, 2]") == "a, 1 | a, 2 | b, 1 | b, 2"
+    assert show("os: [a, b]\nnode:\n  - version: 14\n  - version: 20\n    env: X=1") == "a, 14 | a, 20 X=1 | b, 14 | b, 20 X=1"
+}
+
+// https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations#expanding-or-adding-matrix-configurations
+test "the fruit and animal example" {
+    let y = "fruit: [apple, pear]\nanimal: [cat, dog]\ninclude:\n  - color: green\n  - color: pink\n    animal: cat\n  - fruit: apple\n    shape: circle\n  - fruit: banana\n  - fruit: banana\n    animal: cat"
+    assert show(y) == "apple, cat, pink, circle | apple, dog, green, circle | pear, cat, pink | pear, dog, green | banana | banana, cat"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrixinclude
+test "include extends, adds, or stands alone" {
+    let base = "os: [windows-latest, ubuntu-latest]\nnode: [14, 16]\ninclude:\n  - os: windows-latest\n    node: "
+    assert read_text("${base}16\n    npm: 6").labels.len() == 4
+    assert read_text("os: [m, w, u]\nversion: [12, 14, 16]\ninclude:\n  - os: w\n    version: 17").labels.len() == 10
+    assert show("include:\n  - site: production\n    dc: a\n  - site: staging\n    dc: b") == "production, a | staging, b"
+}
+
+// https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/run-job-variations#excluding-matrix-configurations
+test "exclude needs only a partial match" {
+    let y = "os: [m, w]\nversion: [12, 14, 16]\nenv: [staging, production]\nexclude:\n  - os: m\n    version: 12\n    env: production\n  - os: w\n    version: 16"
+    assert read_text(y).labels.len() == 9
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrixexclude
+test "include runs after exclude and can add back" {
+    assert show("os: [a, b]\nexclude:\n  - os: a\ninclude:\n  - os: a") == "b | a"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstrategymatrix
+test "more than 256 jobs is refused" {
+    let ten = "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"
+    assert show("a: $ten\nb: $ten\nc: [1, 2, 3]") == "invalid"
+}
+
+test "sizes that depend on the run are unknown" {
+    assert show("$${{ fromJSON(needs.a.outputs.m) }}") == "unknown"
+    assert show("os: $${{ fromJSON(needs.a.outputs.m) }}") == "unknown"
+    assert read_text("os: $${{ fromJSON(needs.a.outputs.m) }}").missing[0] == "needs.a.outputs.m"
+    assert read_text("os: [a, '$${{ vars.X }}']").labels.len() == 2
+    assert show("os: [a, '$${{ vars.X }}']\nexclude:\n  - os: a") == "unknown"
+    assert show("os: $${{ fromJSON(vars.list) }}") == "1 | 2"
+    assert show("os: []") == "invalid"
+}
+
+test "an unquoted 3.10 is the number 3.1" {
+    assert show("python: [3.9, 3.10, '3.10']") == "3.9 | 3.1 | 3.10"
+}
+
+test "an alias that contains itself, or a huge one, is unknown" {
+    assert show("x: &x [*x]") == "unknown"
+    let big = "[*c, *c, *c, *c, *c, *c, *c, *c, *c, *c, *c, *c]"
+    assert show("x: [[&a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a], &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b, *b, *b], $big]]") == "unknown"
+}

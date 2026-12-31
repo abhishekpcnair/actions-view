@@ -1,0 +1,332 @@
+/// Walks the steps of one job, once per matrix job when the matrix matters to them.
+namespace actions_view.step
+
+const SYNTAX: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax"
+const CHECKS: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions"
+
+/// `state` is `run`, `failed`, `skipped`, `unknown`, or `some` when matrix jobs differ.
+pub struct Step { name: str, condition: str = "", state: str = "run", reason: str = "", doc: str = "", missing: Vec<str> = [] }
+
+/// `result` is what the job ends with: `success`, `failure` or `unknown`.
+pub struct Report { steps: Vec<Step> = [], result: str = "success", reason: str = "", problem: str = "", flaw: str = "" }
+
+/// The parts of a step that stay the same in every matrix job.
+struct Plain {
+    name: str
+    id: str = ""
+    condition: actions_view.condition.Condition = .Absent
+    written: str = ""
+    lenient: Option<yaml.NodeId> = .None
+    /// Its script may set variables for the steps after it.
+    sets_env: bool = false
+    own_env: Vec<str> = []
+}
+
+priv fn text_of(document: yaml.Doc, node: yaml.NodeId, key: str) -> str {
+    let .Some(x) = actions_view.node.child(document, node, key) else { return "" }
+    actions_view.node.text(document, x)
+}
+
+priv fn first_line(s: str) -> str {
+    for line in s.split("\n") { if !line.trim().is_empty() { return line.trim() } }
+    ""
+}
+
+priv fn plain(document: yaml.Doc, node: yaml.NodeId) -> Plain {
+    let script = text_of(document, node, "run")
+    let name = text_of(document, node, "name")
+    if name.is_empty() { name = text_of(document, node, "uses") }
+    if name.is_empty() { name = first_line(script) }
+    let out = Plain { name: if name.is_empty() { "Unnamed step" } else { move name } }
+    out.id = text_of(document, node, "id")
+    out.condition = actions_view.condition.read(document, node)
+    out.written = text_of(document, node, "if").trim()
+    out.lenient = actions_view.node.child(document, node, "continue-on-error")
+    out.sets_env = script.contains("GITHUB_ENV")
+    if actions_view.node.child(document, node, "env") is .Some(e) {
+        for x in actions_view.node.entries(document, e) { out.own_env.push(x.key.clone()) }
+    }
+    out
+}
+
+/// Keys that let steps overlap. Their order, and so their results, are not worked out here.
+priv fn overlaps(document: yaml.Doc, node: yaml.NodeId) -> bool {
+    for key in ["background", "parallel", "wait", "wait-all", "cancel"] {
+        if actions_view.node.child(document, node, key) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Adds the variables of one `env` map. A later map wins over an earlier one.
+priv fn add_env(document: yaml.Doc, owner: yaml.NodeId, context: actions_view.context.Scope, mut env: Vec<actions_view.context.Given>) {
+    let .Some(node) = actions_view.node.child(document, owner, "env") else { return }
+    if !actions_view.node.is_map(document, node) || actions_view.node.has_merge(document, node) {
+        env.clear()
+        return
+    }
+    for e in actions_view.node.entries(document, node) {
+        let setting = actions_view.condition.setting(document, e.node, context)
+        let value: actions_view.context.Value = .Unknown
+        if actions_view.expr.as_text(setting.value) is .Some(s) { value = .Str(move s) }
+        // YAML may write a number in more than one way, such as 1.10.
+        if setting.value is .Num(_) && actions_view.expr.shape(actions_view.node.text(document, e.node)) is .Plain {
+            value = .Str(actions_view.node.text(document, e.node))
+        }
+        for i in 0..env.len() { if std.text.eq_ignore_ascii_case(env[i].name, e.key) { env[i].value = .Unknown } }
+        env.push(actions_view.context.Given { name: e.key.clone(), value: move value })
+    }
+}
+
+/// Later entries win, so names that repeat are looked up from the end.
+priv fn settled(env: Vec<actions_view.context.Given>, hidden: Vec<str>) -> Vec<actions_view.context.Given> {
+    let out: Vec<actions_view.context.Given> = []
+    let seen: Vec<str> = []
+    let i = env.len()
+    while i > 0 {
+        i -= 1
+        if seen.contains(env[i].name) || hidden.contains(env[i].name) { continue }
+        seen.push(env[i].name.clone())
+        out.push(env[i].clone())
+    }
+    out
+}
+
+/// Only the labels GitHub documents say which system they are. Anyone can name their own runner.
+/// https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+pub fn system(label: str) -> str {
+    let name = ""
+    let rest = ""
+    if label.starts_with("ubuntu-") { name = "Linux"; rest = label[7..].clone() }
+    if label.starts_with("windows-") { name = "Windows"; rest = label[8..].clone() }
+    if label.starts_with("macos-") { name = "macOS"; rest = label[6..].clone() }
+    for tail in ["-arm", "-xlarge", "-large", "-intel"] {
+        if rest.ends_with(tail) {
+            rest = rest[0..rest.len() - tail.len()].clone()
+            break
+        }
+    }
+    if rest == "latest" { return name }
+    if rest.is_empty() { return "" }
+    for i in 0..rest.len() { if rest.byte(i) != '.' && (rest.byte(i) < '0' || rest.byte(i) > '9') { return "" } }
+    name
+}
+
+/// What one step does in one matrix job.
+priv fn decide(step: Plain, context: actions_view.context.Scope, mut problem: str) -> Step {
+    let out = Step { name: step.name.clone(), condition: step.written.clone(), doc: "$SYNTAX#jobsjob_idstepsif" }
+    let blocked = context.success == .No
+    match step.condition {
+        .Refused(why) => { problem = "The `if` of step `${step.name}` $why" }
+        .Unclear(why) => {
+            out.state = "unknown"
+            out.reason = "The `if` $why"
+        }
+        .Absent => {
+            out.doc = CHECKS.clone()
+            match context.success {
+                .Yes => {}
+                .No => { out.state = "skipped"; out.reason = "An earlier step failed." }
+                .Maybe => { out.state = "unknown"; out.reason = "It is unknown if an earlier step failed." }
+            }
+        }
+        .Text(s) => {
+            let w = actions_view.condition.weigh(s, context)
+            if !w.error.is_empty() {
+                if w.sure {
+                    problem = "The `if` of step `${step.name}` is not valid: ${w.error}."
+                    return out
+                }
+                out.state = "unknown"
+                out.reason = "Could not read the `if`: ${w.error}."
+                return out
+            }
+            if blocked && !w.status {
+                out.state = "skipped"
+                out.reason = "An earlier step failed, and the `if` has no status check such as `always()`."
+                out.doc = CHECKS.clone()
+                return out
+            }
+            match w.truth {
+                .Yes => { out.reason = "Its `if` is true${w.because}." }
+                .No => { out.state = "skipped"; out.reason = "Its `if` is false${w.because}." }
+                .Maybe => {
+                    out.state = "unknown"
+                    out.missing = w.missing.clone()
+                    out.reason = if w.missing.len() > 0 { "Its `if` depends on ${actions_view.condition.shown(w.missing, context)}." } else { "Its `if` uses something this simulator cannot work out." }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Everything that happens in one matrix job. `marked` are the steps the person made fail.
+priv fn walk(document: yaml.Doc, root: yaml.NodeId, job: yaml.NodeId, list: Vec<Plain>, marked: Vec<bool>, move context: actions_view.context.Scope) -> Report {
+    let report = Report {}
+    let env: Vec<actions_view.context.Given> = []
+    context.level = .Env
+    add_env(document, root, context, mut env)
+    add_env(document, job, context, mut env)
+    context.level = .Job
+    if actions_view.node.child(document, job, "runs-on") is .Some(x) {
+        if actions_view.condition.setting(document, x, context).value is .Str(label) { context.runner_os = system(label) }
+    }
+    context.level = .Step
+    context.success = .Yes
+    context.failure = .No
+    context.steps = []
+    for n in 0..list.len() {
+        context.env = settled(env, list[n].own_env)
+        let problem = ""
+        let step = decide(list[n], context, mut problem)
+        if !problem.is_empty() {
+            report.problem = move problem
+            return report
+        }
+        let outcome = match step.state { "run" => "success", "skipped" => "skipped", _ => "unsettled" }
+        let conclusion = outcome.clone()
+        if marked[n] && step.state != "skipped" {
+            let lenient: actions_view.glob.Answer = .No
+            if list[n].lenient is .Some(x) {
+                lenient = match actions_view.condition.setting(document, x, context).value { .Bool(b) => actions_view.glob.answer(b), _ => .Maybe }
+            }
+            if step.state == "unknown" {
+                outcome = "unknown"
+                conclusion = "unknown"
+                if lenient != .Yes {
+                    context.success = actions_view.glob.both(context.success, .Maybe)
+                    context.failure = actions_view.glob.either(context.failure, .Maybe)
+                    if report.result == "success" { report.result = "unknown" }
+                }
+            } else {
+                step.state = "failed"
+                step.doc = "$SYNTAX#jobsjob_idstepscontinue-on-error"
+                outcome = "failure"
+                match lenient {
+                    .Yes => {
+                        conclusion = "success"
+                        step.reason = "You marked this step as failed. `continue-on-error` lets the job go on."
+                    }
+                    .No => {
+                        conclusion = "failure"
+                        step.reason = "You marked this step as failed."
+                        context.success = .No
+                        context.failure = .Yes
+                        report.result = "failure"
+                        if report.reason.is_empty() { report.reason = "Its step `${step.name}` failed." }
+                    }
+                    .Maybe => {
+                        conclusion = "unknown"
+                        step.reason = "You marked this step as failed. If `continue-on-error` applies is unknown."
+                        context.success = actions_view.glob.both(context.success, .Maybe)
+                        context.failure = actions_view.glob.either(context.failure, .Maybe)
+                        if report.result == "success" { report.result = "unknown" }
+                    }
+                }
+            }
+        }
+        if list[n].sets_env && step.state != "skipped" { env.clear() }
+        if !list[n].id.is_empty() { context.steps.push(actions_view.context.Need { id: list[n].id.clone(), result: move conclusion, outcome: move outcome }) }
+        report.steps.push(move step)
+    }
+    report
+}
+
+/// Joins one step over all matrix jobs.
+priv fn joined(all: Vec<Report>, n: u64, labels: Vec<str>) -> Step {
+    let out = all[0].steps[n].clone()
+    let same = true
+    let runs: Vec<str> = []
+    let failed: u64 = 0
+    let unknown: u64 = 0
+    for i in 0..all.len() {
+        let step = all[i].steps[n]
+        if step.state != out.state { same = false }
+        if step.state == "run" || step.state == "failed" { runs.push(labels[i].clone()) }
+        if step.state == "failed" { failed += 1 }
+        if step.state == "unknown" { unknown += 1 }
+        for m in step.missing { if !out.missing.contains(m) { out.missing.push(m.clone()) } }
+    }
+    if same {
+        // The first job's facts may not hold for the others.
+        for i in 1..all.len() {
+            if all[i].steps[n].reason != out.reason {
+                out.reason = match out.state { "skipped" => "Its `if` is false in every matrix job.", "run" => "Its `if` is true in every matrix job.", _ => out.reason.clone() }
+            }
+        }
+        return out
+    }
+    out.state = if failed > 0 { "failed" } else if unknown > 0 { "unknown" } else { "some" }
+    out.reason = "Runs in ${runs.len()} of ${all.len()} matrix jobs"
+    if runs.len() > 0 && runs.len() <= 6 { out.reason.push(": ${std.text.join(runs, "; ")}") }
+    out.reason.push(".")
+    if unknown > 0 { out.reason.push(" Unknown in $unknown.") }
+    if failed > 0 { out.reason.push(" You marked it as failed.") }
+    out
+}
+
+/// Whether anything the steps look at can differ between matrix jobs.
+priv fn uses_matrix(document: yaml.Doc, root: yaml.NodeId, job: yaml.NodeId, list: Vec<Plain>) -> bool {
+    let runner = false
+    for step in list {
+        if step.written.contains("matrix") { return true }
+        if step.written.contains("runner") { runner = true }
+        if step.lenient is .Some(x) { if actions_view.node.text(document, x).contains("matrix") { return true } }
+    }
+    for owner in [root, job] {
+        if actions_view.node.child(document, owner, "env") is .Some(env) {
+            for e in actions_view.node.entries(document, env) { if actions_view.node.text(document, e.node).contains("matrix") { return true } }
+        }
+    }
+    runner && text_of(document, job, "runs-on").contains("matrix")
+}
+
+/// `path` names the job in `failed`, where a step is written `job#0`.
+pub fn run(document: yaml.Doc, root: yaml.NodeId, job: yaml.NodeId, legs: actions_view.matrix.Legs, context: actions_view.context.Scope, path: str) -> Report {
+    let .Some(node) = actions_view.node.child(document, job, "steps") else { return Report {} }
+    if !actions_view.node.is_seq(document, node) { return Report { flaw: "The `steps` could not be read." } }
+    let list: Vec<Plain> = []
+    let marked: Vec<bool> = []
+    let any = false
+    let overlapping = false
+    for raw in actions_view.node.children(document, node) {
+        let id = actions_view.node.real(document, raw)
+        if !actions_view.node.is_map(document, id) || actions_view.node.has_merge(document, id) { return Report { flaw: "One of the `steps` could not be read, so none of them are simulated." } }
+        if overlaps(document, id) { overlapping = true }
+        let failed = context.request.failed.contains("$path#${list.len()}")
+        any = any || failed
+        marked.push(failed)
+        list.push(plain(document, id))
+    }
+    if overlapping {
+        return Report { flaw: "This job runs steps side by side (`background` or `parallel`). This simulator only follows steps that run one after another.", result: if any { "unknown" } else { "success" } }
+    }
+    let base = context.clone()
+    if !legs.known || legs.cells.len() < 2 || !uses_matrix(document, root, job, list) {
+        base.cells = if !legs.known || legs.cells.len() > 1 { .None } else if legs.cells.len() == 1 { .Some(legs.cells[0].clone()) } else { .Some([]) }
+        return walk(document, root, job, list, marked, move base)
+    }
+    let all: Vec<Report> = []
+    let failures: u64 = 0
+    for cells in legs.cells {
+        let own = base.clone()
+        own.cells = .Some(cells.clone())
+        let report = walk(document, root, job, list, marked, move own)
+        if !report.problem.is_empty() { return report }
+        if report.result == "failure" { failures += 1 }
+        all.push(move report)
+    }
+    let out = Report {}
+    for report in all {
+        if report.result == "failure" && out.result != "failure" {
+            out.result = "failure"
+            out.reason = report.reason.clone()
+        }
+        if report.result == "unknown" && out.result == "success" { out.result = "unknown" }
+    }
+    if failures > 0 && failures < all.len() {
+        out.reason = "${out.reason[0..out.reason.len() - 1]} in $failures of ${all.len()} matrix jobs. GitHub may then cancel the others, see `fail-fast`."
+    }
+    for n in 0..list.len() { out.steps.push(joined(all, n, legs.labels)) }
+    out
+}

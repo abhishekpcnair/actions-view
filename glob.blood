@@ -1,0 +1,174 @@
+/// Filter patterns for branches, tags and paths.
+namespace actions_view.glob
+
+/// A three-way answer. `Maybe` means the simulator cannot tell, and must say so.
+@derive(Copy, Eq)
+pub enum Answer { Yes, No, Maybe }
+
+pub fn negate(a: Answer) -> Answer {
+    match a { .Yes => .No, .No => .Yes, .Maybe => .Maybe }
+}
+
+pub fn both(a: Answer, b: Answer) -> Answer {
+    if a == .No || b == .No { return .No }
+    if a == .Maybe || b == .Maybe { return .Maybe }
+    .Yes
+}
+
+pub fn either(a: Answer, b: Answer) -> Answer { negate(both(negate(a), negate(b))) }
+
+pub fn answer(b: bool) -> Answer { if b { .Yes } else { .No } }
+
+@derive(Copy, Eq)
+enum Kind { Class, Star, Deep, DeepDir }
+
+@derive(Copy, Eq)
+enum Times { One, Opt, Many }
+
+/// `set` holds inclusive byte ranges as low, high pairs. One literal byte is one pair.
+struct Atom { kind: Kind, times: Times, set: Vec<u8> }
+
+struct Unsupported { why: str }
+
+priv fn is_range_char(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+priv fn literal(byte: u8) -> Atom { Atom { kind: .Class, times: .One, set: [byte, byte] } }
+
+/// Splits one pattern (without its leading `!`) into atoms.
+priv fn compile(p: str) -> Vec<Atom> fails { Unsupported } {
+    let atoms: Vec<Atom> = []
+    let i: u64 = 0
+    let n = p.len()
+    while i < n {
+        let byte = p.byte(i)
+        if byte == '*' {
+            if i + 1 < n && p.byte(i + 1) == '*' {
+                let at_start = i == 0 || p.byte(i - 1) == '/'
+                if at_start && i + 2 < n && p.byte(i + 2) == '/' {
+                    atoms.push(Atom { kind: .DeepDir, times: .One, set: [] })
+                    i += 3
+                } else {
+                    atoms.push(Atom { kind: .Deep, times: .One, set: [] })
+                    i += 2
+                }
+            } else {
+                atoms.push(Atom { kind: .Star, times: .One, set: [] })
+                i += 1
+            }
+        } else if byte == '?' || byte == '+' {
+            if atoms.len() == 0 { fail Unsupported { why: "it starts with a repeat sign" } }
+            let last = atoms.len() - 1
+            let prev = atoms[last].set
+            let ok = atoms[last].kind == .Class && atoms[last].times == .One && prev[0] < 128
+            if !ok { fail Unsupported { why: "a repeat sign follows something that is not a single character" } }
+            atoms[last].times = if byte == '?' { Times.Opt } else { Times.Many }
+            i += 1
+        } else if byte == '[' {
+            let set: Vec<u8> = []
+            i += 1
+            while i < n && p.byte(i) != ']' {
+                let a = p.byte(i)
+                if !is_range_char(a) { fail Unsupported { why: "the brackets hold something other than letters and digits" } }
+                if i + 2 < n && p.byte(i + 1) == '-' && p.byte(i + 2) != ']' {
+                    let b = p.byte(i + 2)
+                    if !is_range_char(b) { fail Unsupported { why: "the brackets hold something other than letters and digits" } }
+                    set.push(a)
+                    set.push(b)
+                    i += 3
+                } else {
+                    set.push(a)
+                    set.push(a)
+                    i += 1
+                }
+            }
+            if i >= n { fail Unsupported { why: "a bracket is never closed" } }
+            if set.len() == 0 { fail Unsupported { why: "the brackets are empty" } }
+            atoms.push(Atom { kind: .Class, times: .One, set: move set })
+            i += 1
+        } else if byte == '\\' {
+            if i + 1 >= n { fail Unsupported { why: "it ends with a backslash" } }
+            atoms.push(literal(p.byte(i + 1)))
+            i += 2
+        } else {
+            atoms.push(literal(byte))
+            i += 1
+        }
+    }
+    atoms
+}
+
+priv fn in_set(set: Vec<u8>, byte: u8) -> bool {
+    let k: u64 = 0
+    while k + 1 < set.len() {
+        if byte >= set[k] && byte <= set[k + 1] { return true }
+        k += 2
+    }
+    false
+}
+
+/// Tracks every reachable text position per atom, so the cost is pattern length times text length.
+priv fn run(atoms: Vec<Atom>, text: str) -> bool {
+    let n = text.len()
+    let cur: Vec<bool> = Vec.filled(n + 1, false)
+    cur[0] = true
+    for a in atoms {
+        let next: Vec<bool> = Vec.filled(n + 1, false)
+        let seen = false
+        for i in 0..n + 1 {
+            let here = cur[i]
+            let before = i > 0 && cur[i - 1]
+            let carried = i > 0 && next[i - 1]
+            let byte: u8 = if i > 0 { text.byte(i - 1) } else { 0 }
+            next[i] = match a.kind {
+                .Star => here || (carried && byte != '/'),
+                .Deep => here || carried,
+                .DeepDir => here || (seen && byte == '/'),
+                .Class => match a.times {
+                    .One => before && in_set(a.set, byte),
+                    .Opt => here || (before && in_set(a.set, byte)),
+                    .Many => (before || carried) && i > 0 && in_set(a.set, byte),
+                },
+            }
+            seen = seen || here
+        }
+        cur = move next
+    }
+    cur[n]
+}
+
+/// Does one pattern, without a leading `!`, match the whole text?
+priv fn matches(pattern: str, text: str) -> Answer {
+    let atoms = compile(pattern) catch { Unsupported { .. } => { return .Maybe } }
+    answer(run(atoms, text))
+}
+
+/// The outcome of a pattern list, and the pattern that decided it.
+pub struct Hit { state: Answer, by: str }
+
+/// Patterns are checked in order and the last match wins. `!` turns a match into an exclusion.
+pub fn check_list(patterns: Vec<str>, text: str) -> Hit {
+    let state: Answer = .No
+    let by = ""
+    for p in patterns {
+        let negative = p.starts_with("!")
+        let body: str = if negative { p[1..].clone() } else { p.clone() }
+        match matches(body, text) {
+            .Yes => {
+                state = if negative { Answer.No } else { Answer.Yes }
+                by = p.clone()
+            }
+            .Maybe => { return Hit { state: .Maybe, by: p.clone() } }
+            .No => {}
+        }
+    }
+    Hit { state, by: move by }
+}
+
+pub fn has_positive(patterns: Vec<str>) -> bool {
+    for p in patterns {
+        if !p.starts_with("!") { return true }
+    }
+    false
+}

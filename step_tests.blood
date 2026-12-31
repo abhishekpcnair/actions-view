@@ -1,0 +1,134 @@
+namespace actions_view.step
+
+/// One letter per step of the first job: run, failed, skipped, some matrix jobs, unknown (`?`).
+priv fn letters(job: actions_view.plan.Job) -> str {
+    let out = ""
+    for s in job.steps { out.push(match s.state { "run" => "r", "failed" => "f", "skipped" => "s", "some" => "m", _ => "?" }) }
+    out
+}
+
+priv fn go(body: str, failed: str) -> actions_view.plan.Plan {
+    let r = actions_view.request.Request { workflow: "on: push\nenv: { TOP: one }\njobs:\n  a:\n$body  b: { needs: a }\n" }
+    if !failed.is_empty() { r.failed = failed.split(" ") }
+    actions_view.plan.make(r)
+}
+
+/// The steps, then the state of the job itself and of the one after it.
+priv fn ask(body: str, failed: str) -> str {
+    let p = go(body, failed)
+    if !p.error.is_empty() { return "invalid" }
+    "${letters(p.jobs[0])} ${p.jobs[0].state} ${p.jobs[1].state}"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-using-status-check-functions
+test "a failed step skips the rest, except steps that ask for it" {
+    let y = "    steps:\n      - run: one\n      - run: two\n      - { if: failure(), run: backup }\n      - { if: always(), run: clean }\n      - { if: github.ref == 'refs/heads/main', run: ship }\n"
+    assert ask(y, "") == "rrsrr run run"
+    assert ask(y, "a#0") == "fsrrs failed skipped"
+    assert go(y, "a#0").jobs[0].reason == "Its step `one` failed."
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
+test "continue-on-error splits outcome from conclusion" {
+    let y = "    steps:\n      - { id: x, run: one, continue-on-error: true }\n      - { if: steps.x.outcome == 'failure', run: o }\n      - { if: steps.x.conclusion == 'failure', run: c }\n      - { if: failure(), run: f }\n"
+    assert ask(y, "a#0") == "frss run run"
+    assert ask(y, "") == "rsss run run"
+    let open = "    steps:\n      - { id: x, run: one, continue-on-error: \"$${{ vars.X == '1' }}\" }\n      - run: two\n"
+    assert ask(open, "a#0") == "f? run unknown"
+}
+
+// A step that comes later, or does not exist, has no result yet and reads as empty.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
+test "step outputs are asked for, once per job" {
+    let y = "    steps:\n      - { id: x, run: one }\n      - { if: steps.x.outputs.go == 'yes', run: two }\n      - { if: steps.later.outcome == 'success', run: three }\n      - { id: later, run: four }\n"
+    let p = go(y, "")
+    assert letters(p.jobs[0]) == "r?sr"
+    assert p.jobs[0].steps[1].missing[0] == "a/steps.x.outputs.go"
+    assert p.jobs[0].steps[1].reason.contains("`steps.x.outputs.go`")
+    let r = actions_view.request.Request { workflow: "on: push\njobs:\n  a:\n$y  b:\n$y" }
+    r.known = [actions_view.request.Pair { key: "a/steps.x.outputs.go", value: "yes" }]
+    let q = actions_view.plan.make(r)
+    assert letters(q.jobs[0]) == "rrsr" && letters(q.jobs[1]) == "r?sr"
+}
+
+test "a skipped step has no outputs" {
+    assert ask("    steps:\n      - { id: x, if: false, run: one }\n      - { if: steps.x.outputs.go == '', run: two }\n", "") == "sr run run"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+test "what a step condition may use" {
+    assert ask("    steps:\n      - { if: env.TOP == 'one', run: x }\n", "") == "r run run"
+    assert ask("    env: { TOP: two }\n    steps:\n      - { if: env.TOP == 'one', run: x }\n", "") == "s run run"
+    assert ask("    steps:\n      - { if: \"hashFiles('x') != ''\", run: x }\n", "") == "? run run"
+    assert ask("    steps:\n      - { if: secrets.KEY != '', run: x }\n", "") == "invalid"
+    assert ask("    steps:\n      - { if: job.status == 'success', run: x }\n", "") == "r run run"
+}
+
+// Any earlier script or action may set a variable, so a name nobody declared is not empty for sure.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#setting-an-environment-variable
+test "variables a script may have set are unknown" {
+    assert ask("    steps:\n      - { if: env.OTHER == '', run: x }\n", "") == "? run run"
+    assert ask("    steps:\n      - run: echo TOP=two >> $$GITHUB_ENV\n      - { if: env.TOP == 'one', run: x }\n", "") == "r? run run"
+    assert ask("    steps:\n      - { if: env.TOP == 'one', run: x, env: { TOP: two } }\n", "") == "? run run"
+    assert ask("    env: { K: \"$${{ secrets.K }}\" }\n    steps:\n      - { if: env.K != '', run: x }\n", "") == "? run run"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#matrix-context
+test "steps are checked in every matrix job" {
+    let y = "    strategy: { matrix: { os: [ubuntu-latest, windows-latest], v: [1, 2, 3] } }\n    runs-on: $${{ matrix.os }}\n    steps:\n      - run: x\n      - { if: matrix.v == 2, run: y }\n      - { if: runner.os == 'Linux', run: z }\n      - { if: matrix.nope == 'a', run: n }\n"
+    assert ask(y, "") == "rmms run run"
+    let p = go(y, "")
+    assert p.jobs[0].steps[1].reason.starts_with("Runs in 2 of 6 matrix jobs: ubuntu-latest, 2; windows-latest, 2.")
+    assert p.jobs[0].steps[2].reason.starts_with("Runs in 3 of 6")
+    assert ask(y, "a#1") == "rfms failed skipped"
+    assert go(y, "a#1").jobs[0].reason.contains("in 2 of 6 matrix jobs")
+}
+
+test "an unread matrix leaves its values unknown" {
+    let y = "    strategy: { matrix: { v: \"$${{ fromJSON(vars.LIST) }}\" } }\n    steps:\n      - { if: matrix.v == 2, run: y }\n"
+    assert ask(y, "") == "? run run"
+    assert ask("    strategy: { matrix: { v: [\"$${{ vars.X }}\", b] } }\n    steps:\n      - { if: matrix.v == 'b', run: y }\n", "") == "? run run"
+}
+
+// https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+test "only documented labels tell the system" {
+    assert system("ubuntu-24.04-arm") == "Linux" && system("windows-2025") == "Windows" && system("macos-15-xlarge") == "macOS"
+    assert system("ubuntu-big") == "" && system("self-hosted") == "" && system("ubuntu-") == ""
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsparallel
+test "steps side by side are not followed" {
+    let y = "    steps:\n      - parallel:\n          - run: x\n      - { if: failure(), run: y }\n"
+    assert ask(y, "") == " run run"
+    assert go(y, "").jobs[0].notes[0].contains("side by side")
+}
+
+test "failing a whole job does not blame a step" {
+    assert ask("    steps:\n      - run: x\n      - { if: failure(), run: y }\n", "a") == "?? failed skipped"
+}
+
+test "steps that could not be read" {
+    assert go("    steps: { x: y }\n", "").jobs[0].notes.len() == 1
+    assert go("    steps: [x]\n", "").jobs[0].notes.len() == 1
+    assert ask("    steps:\n      - { if: \"$${{ false }} x\", run: y }\n", "") == "? run run"
+}
+
+priv fn filled(body: str, key: str, value: str) -> str {
+    let r = actions_view.request.Request { workflow: "on: push\nenv: { TOP: one }\njobs:\n  a:\n$body" }
+    r.known = [actions_view.request.Pair { key: key.clone(), value: value.clone() }]
+    letters(actions_view.plan.make(r).jobs[0])
+}
+
+test "a filled-in value never replaces one that is known" {
+    let matrix = "    strategy: { matrix: { v: [\"$${{ vars.X }}\", b] } }\n    steps:\n      - { if: matrix.v == 'b', run: y }\n"
+    assert filled(matrix, "a/matrix.v", "x") == "?"
+    let env = "    steps:\n      - { if: env.TOP == 'one', run: x }\n      - run: echo TOP=two >> $$GITHUB_ENV\n      - { if: env.TOP == 'one', run: y }\n"
+    assert filled(env, "a/env.TOP", "two") == "rrs"
+    let skipped = "    steps:\n      - { id: x, if: false, run: one }\n      - { if: steps.x.outputs.go == 'yes', run: two }\n"
+    assert filled(skipped, "a/steps.x.outputs.go", "yes") == "ss"
+}
+
+test "one box cannot answer for several matrix jobs" {
+    let y = "    strategy: { matrix: { v: \"$${{ fromJSON(vars.LIST) }}\" } }\n    steps:\n      - { if: matrix.v == 2, run: y }\n"
+    assert go(y, "").jobs[0].steps[0].missing.len() == 0
+}

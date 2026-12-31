@@ -1,0 +1,19 @@
+namespace actions_view.request
+
+test "reads a request and keeps defaults" {
+    let r = parse("{\"workflow\":\"on: push\",\"event\":\"pull_request\",\"files\":[\"a.md\",\" \"],\"known\":[[\"vars.X\",\"1\"]],\"merged\":true}")?
+    assert r.is_pr()
+    assert r.files.len() == 1
+    assert r.base == "main"
+    assert find(r.known, "VARS.x") == .Some("1")
+    assert r.full_ref() == "refs/pull/1/merge"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
+test "a merged pull request points at the branch it was merged into" {
+    let r = Request { workflow: "", event: "pull_request", action: "closed", merged: true, base: "main" }
+    assert r.full_ref() == "refs/heads/main"
+    let open = Request { workflow: "", event: "pull_request", action: "closed", number: "7" }
+    assert open.full_ref() == "refs/pull/7/merge"
+    assert open.short_ref() == "7/merge"
+}

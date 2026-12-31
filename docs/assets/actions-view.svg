@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 697 100" role="img" aria-label="actions-view" fill="#dc1f3a" fill-rule="evenodd">
+  <path transform="translate(0)" d="M0 100V12L12 0H44L56 12V100H37V70H19V100ZM19 19V52H37V19Z"/>
+  <path transform="translate(65)" d="M56 36V12L44 0H12L0 12V88L12 100H44L56 88V64H37V81H19V19H37V36Z"/>
+  <path transform="translate(130)" d="M0 0H56V19H37.5V100H18.5V19H0Z"/>
+  <path transform="translate(195)" d="M0 0H19V100H0Z"/>
+  <path transform="translate(223)" d="M0 12L12 0H44L56 12V88L44 100H12L0 88ZM19 19V81H37V19Z"/>
+  <path transform="translate(288)" d="M0 100V0H19L41 52V0H60V100H41L19 48V100Z"/>
+  <path transform="translate(357)" d="M56 32V12L44 0H12L0 12V47L12 59H37V81H19V68H0V88L12 100H44L56 88V52L44 40H19V19H37V32Z"/>
+  <path transform="translate(422)" d="M0 41H26V60H0Z"/>
+  <path transform="translate(457)" d="M0 0H20L30 64L40 0H60L41 100H19Z"/>
+  <path transform="translate(526)" d="M0 0H19V100H0Z"/>
+  <path transform="translate(554)" d="M0 0H48V19H19V40H42V59H19V81H48V100H0Z"/>
+  <path transform="translate(611)" d="M0 0H19L27 60L35 14H51L59 60L67 0H86L70 100H51L43 50L35 100H16Z"/>
+</svg>

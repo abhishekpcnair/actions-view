@@ -1,0 +1,68 @@
+/// What GitHub documents about each event: its activity types, its ref and its filters.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+namespace actions_view.event
+
+/// Which ref `github.ref` holds. `Open` means the page does not ask for it, so it is unknown.
+@derive(Copy, Eq)
+pub enum Ref { Chosen, Default, Pull, Target, Tag, Open }
+
+/// `usual` lists the types that start a workflow without a `types` filter.
+pub struct Event { types: Vec<str>, usual: Vec<str>, points: Ref, filters: Vec<str> }
+
+const PULL: str = "synchronize opened reopened closed labeled unlabeled edited ready_for_review converted_to_draft review_requested review_request_removed assigned unassigned milestoned demilestoned locked unlocked enqueued dequeued auto_merge_enabled auto_merge_disabled"
+
+priv fn words(s: str) -> Vec<str> { if s.is_empty() { [] } else { s.split(" ") } }
+
+priv fn row(types: str, points: Ref, filters: str) -> Option<Event> {
+    .Some(Event { types: words(types), usual: words(types), points, filters: words(filters) })
+}
+
+/// `.None` for a name that is not a documented event.
+pub fn find(name: str) -> Option<Event> {
+    match name {
+        "push" => row("", .Chosen, "branches branches-ignore tags tags-ignore paths paths-ignore"),
+        "pull_request" | "pull_request_target" => {
+            let points: Ref = if name == "pull_request" { .Pull } else { .Target }
+            .Some(Event { types: words(PULL), usual: ["opened", "synchronize", "reopened"], points, filters: words("branches branches-ignore paths paths-ignore") })
+        }
+        "workflow_dispatch" => row("", .Chosen, "inputs"),
+        "schedule" => row("", .Default, ""),
+        "release" => row("published released prereleased created edited deleted unpublished", .Tag, ""),
+        "workflow_run" => row("completed requested in_progress", .Default, "workflows branches branches-ignore"),
+        "issue_comment" | "discussion_comment" => row("created edited deleted", .Default, ""),
+        "issues" => row("opened edited deleted transferred pinned unpinned closed reopened assigned unassigned labeled unlabeled locked unlocked milestoned demilestoned typed untyped field_added field_removed status_changed", .Default, ""),
+        "pull_request_review" => row("submitted edited dismissed", .Pull, ""),
+        "pull_request_review_comment" => row("created edited deleted", .Pull, ""),
+        "merge_group" => row("checks_requested", .Open, "branches branches-ignore"),
+        "repository_dispatch" => row("", .Default, ""),
+        "create" => row("", .Chosen, ""),
+        "delete" | "fork" | "gollum" | "page_build" | "public" | "status" | "image_version" => row("", .Default, ""),
+        "deployment" | "deployment_status" => row("", .Open, ""),
+        "registry_package" => row("published updated", .Open, ""),
+        "branch_protection_rule" => row("created edited deleted", .Default, ""),
+        "check_run" => row("created rerequested completed requested_action", .Default, ""),
+        "check_suite" => row("completed", .Default, ""),
+        "discussion" => row("created edited deleted transferred pinned unpinned labeled unlabeled locked unlocked category_changed answered unanswered", .Default, ""),
+        "label" => row("created edited deleted", .Default, ""),
+        "milestone" => row("created closed opened edited deleted", .Default, ""),
+        "watch" => row("started", .Default, ""),
+        _ => .None,
+    }
+}
+
+/// Events whose payload has the given top-level key. Empty when this simulator does not know.
+pub fn owners(key: str) -> Vec<str> {
+    match key {
+        "pull_request" => ["pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment"],
+        "issue" => ["issues", "issue_comment"],
+        "comment" => ["issue_comment", "discussion_comment", "pull_request_review_comment"],
+        "review" => ["pull_request_review"],
+        "discussion" => ["discussion", "discussion_comment"],
+        "deployment" => ["deployment", "deployment_status"],
+        "client_payload" => ["repository_dispatch"],
+        "inputs" => ["workflow_dispatch"],
+        "head_commit" | "commits" => ["push"],
+        "release" | "workflow_run" | "schedule" | "merge_group" | "deployment_status" | "check_run" => [key.clone()],
+        _ => [],
+    }
+}

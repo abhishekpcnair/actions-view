@@ -1,0 +1,576 @@
+/// Evaluates GitHub expressions with a third outcome: unknown.
+namespace actions_view.expr
+
+/// `sure` means GitHub itself rejects this text; otherwise this reader gave up on it.
+pub struct Bad { message: str, sure: bool = false }
+
+/// A value, how it counts in a condition, and which unknown paths stand in the way.
+pub struct Outcome { value: actions_view.context.Value, truth: actions_view.glob.Answer, missing: Vec<str> = [], path: str = "" }
+
+pub struct Reader {
+    src: str
+    at: u64 = 0
+    depth: u64 = 0
+    /// Set when a status function appears, which switches off the implied `success()`.
+    status: bool = false
+    /// Looked-up values in plain words, for the reason line.
+    facts: Vec<str> = []
+}
+
+const MAX_DEPTH: u64 = 40
+const MAX_LEN: u64 = 21_000
+
+priv fn is_word(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-'
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn Reader.peek(reader: Reader) -> u8 { if reader.at < reader.src.len() { reader.src.byte(reader.at) } else { 0 } }
+
+priv fn Reader.peek2(reader: Reader) -> u8 { if reader.at + 1 < reader.src.len() { reader.src.byte(reader.at + 1) } else { 0 } }
+
+priv fn Reader.space(mut reader: Reader) {
+    while reader.at < reader.src.len() && (reader.peek() == ' ' || reader.peek() == '\n' || reader.peek() == '\t' || reader.peek() == '\r') { reader.at += 1 }
+}
+
+priv fn Reader.eat(mut reader: Reader, s: str) -> bool {
+    reader.space()
+    if reader.at + s.len() > reader.src.len() { return false }
+    for i in 0..s.len() {
+        if reader.src.byte(reader.at + i) != s.byte(i) { return false }
+    }
+    reader.at += s.len()
+    true
+}
+
+priv fn truthy(v: actions_view.context.Value) -> actions_view.glob.Answer {
+    match v {
+        .Null => .No,
+        .Bool(b) => actions_view.glob.answer(b),
+        .Num(n) => actions_view.glob.answer(!(n == 0.0 || n.is_nan())),
+        .Str(s) => actions_view.glob.answer(!s.is_empty()),
+        .Json(_) => .Yes,
+        .Unknown => .Maybe,
+    }
+}
+
+priv fn of(move v: actions_view.context.Value) -> Outcome {
+    let truth = truthy(v)
+    Outcome { value: move v, truth }
+}
+
+priv fn join_missing(a: Outcome, b: Outcome) -> Vec<str> {
+    let out = a.missing.clone()
+    for m in b.missing {
+        if !out.contains(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators
+priv fn number(v: actions_view.context.Value) -> f64 {
+    match v {
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(n) => n,
+        .Str(s) => {
+            let t = s.trim()
+            if t.is_empty() { return 0.0 }
+            let j = std.json.Value.parse(t) catch { std.json.Bad { .. } => { return 0.0 / 0.0 } }
+            if !j.is_number() { return 0.0 / 0.0 }
+            j.as_f64() ?? (0.0 / 0.0)
+        }
+        _ => 0.0 / 0.0,
+    }
+}
+
+priv fn show_number(n: f64) -> str {
+    if n.is_finite() && n == n.trunc() && n < 1000000000000000.0 && n > -1000000000000000.0 {
+        return "${n.to_i64()}"
+    }
+    "$n"
+}
+
+/// The text form used by functions; `.None` for arrays, objects and unknowns.
+pub fn as_text(v: actions_view.context.Value) -> Option<str> {
+    match v {
+        .Null => .Some(""),
+        .Bool(b) => if b { .Some("true") } else { .Some("false") },
+        .Num(n) => .Some(show_number(n)),
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn is_unknown(v: actions_view.context.Value) -> bool { v is .Unknown }
+
+priv fn is_json(v: actions_view.context.Value) -> bool { v is .Json(_) }
+
+pub fn equal(a: actions_view.context.Value, b: actions_view.context.Value) -> actions_view.glob.Answer {
+    if is_unknown(a) || is_unknown(b) { return .Maybe }
+    // Arrays and objects are equal only when they are the same instance, which is not tracked here.
+    if is_json(a) && is_json(b) { return .Maybe }
+    if a is .Str(x) && b is .Str(y) { return actions_view.glob.answer(std.text.eq_ignore_ascii_case(x, y)) }
+    // Differing types become numbers. NaN equals nothing.
+    actions_view.glob.answer(number(a) == number(b))
+}
+
+priv fn less(a: actions_view.context.Value, b: actions_view.context.Value, or_equal: bool) -> actions_view.glob.Answer {
+    if is_unknown(a) || is_unknown(b) { return .Maybe }
+    if a is .Str(x) && b is .Str(y) {
+        let o = std.text.cmp(std.text.ascii_upper_str(x), std.text.ascii_upper_str(y))
+        return actions_view.glob.answer(o is .Less || (or_equal && o is .Equal))
+    }
+    let m = number(a)
+    let n = number(b)
+    actions_view.glob.answer(m < n || (or_equal && m == n))
+}
+
+priv fn from_tri(t: actions_view.glob.Answer, move missing: Vec<str>) -> Outcome {
+    match t {
+        .Yes => Outcome { value: .Bool(true), truth: .Yes },
+        .No => Outcome { value: .Bool(false), truth: .No },
+        .Maybe => Outcome { value: .Unknown, truth: .Maybe, missing: move missing },
+    }
+}
+
+const HEAD_REPO: str = "github.event.pull_request.head.repo.full_name"
+
+/// `head.repo.full_name == github.repository` asks "is this from a fork?", which the page knows
+/// even when the repository name was left blank.
+priv fn fork_question(context: actions_view.context.Scope, a: Outcome, b: Outcome) -> bool {
+    let x = std.text.ascii_lower_str(a.path)
+    let y = std.text.ascii_lower_str(b.path)
+    context.request.has_pull() && ((x == HEAD_REPO && y == "github.repository") || (y == HEAD_REPO && x == "github.repository"))
+}
+
+priv fn Reader.any(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    reader.depth += 1
+    if reader.depth > MAX_DEPTH { fail Bad { message: "the condition is nested too deeply for this reader" } }
+    let a = reader.all(context)?
+    while reader.eat("||") {
+        let b = reader.all(context)?
+        a = match a.truth {
+            .Yes => move a,
+            .No => move b,
+            .Maybe => if b.truth == .Yes {
+                Outcome { value: .Unknown, truth: .Yes, missing: join_missing(a, b) }
+            } else {
+                Outcome { value: .Unknown, truth: .Maybe, missing: join_missing(a, b) }
+            },
+        }
+    }
+    reader.depth -= 1
+    a
+}
+
+priv fn Reader.all(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    let a = reader.equality(context)?
+    while reader.eat("&&") {
+        let b = reader.equality(context)?
+        a = match a.truth {
+            .No => move a,
+            .Yes => move b,
+            .Maybe => if b.truth == .No {
+                Outcome { value: .Unknown, truth: .No, missing: join_missing(a, b) }
+            } else {
+                Outcome { value: .Unknown, truth: .Maybe, missing: join_missing(a, b) }
+            },
+        }
+    }
+    a
+}
+
+priv fn Reader.equality(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    let a = reader.relation(context)?
+    loop {
+        let negate = false
+        if reader.eat("!=") { negate = true } else if !reader.eat("==") { break }
+        let b = reader.relation(context)?
+        let t = if fork_question(context, a, b) { actions_view.glob.answer(!context.request.fork) } else { equal(a.value, b.value) }
+        if negate { t = actions_view.glob.negate(t) }
+        a = from_tri(t, join_missing(a, b))
+    }
+    a
+}
+
+priv fn Reader.relation(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    let a = reader.unary(context)?
+    loop {
+        let flip = false
+        let or_equal = false
+        if reader.eat("<=") {
+            or_equal = true
+        } else if reader.eat(">=") {
+            flip = true
+            or_equal = true
+        } else if reader.eat("<") {
+            flip = false
+        } else if reader.eat(">") {
+            flip = true
+        } else {
+            break
+        }
+        let b = reader.unary(context)?
+        let t = if flip { less(b.value, a.value, or_equal) } else { less(a.value, b.value, or_equal) }
+        a = from_tri(t, join_missing(a, b))
+    }
+    a
+}
+
+priv fn Reader.unary(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    reader.space()
+    if reader.peek() == '!' && reader.peek2() != '=' {
+        reader.at += 1
+        reader.depth += 1
+        if reader.depth > MAX_DEPTH { fail Bad { message: "the condition is nested too deeply for this reader" } }
+        let a = reader.unary(context)?
+        reader.depth -= 1
+        return from_tri(actions_view.glob.negate(a.truth), a.missing.clone())
+    }
+    reader.primary(context)?
+}
+
+priv fn Reader.primary(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    reader.space()
+    let ch = reader.peek()
+    if ch == 0 { fail Bad { message: "the condition ends too early" } }
+    if ch == '(' {
+        reader.at += 1
+        let a = reader.any(context)?
+        if !reader.eat(")") { fail Bad { message: "a bracket is never closed" } }
+        return reader.postfix(context, move a)?
+    }
+    if ch == '\'' { return of(.Str(reader.quoted()?)) }
+    if ch == '"' { fail Bad { message: "GitHub expressions use single quotes, not double quotes", sure: true } }
+    if is_digit(ch) || ch == '-' || ch == '+' || ch == '.' { return of(.Num(reader.numeral()?)) }
+    if !is_word(ch) { fail Bad { message: "an unexpected character in the condition" } }
+    let word = reader.word()
+    reader.space()
+    if reader.peek() == '(' {
+        reader.at += 1
+        let v = reader.call(context, word)?
+        return reader.postfix(context, move v)?
+    }
+    match word {
+        "true" => { return of(.Bool(true)) }
+        "false" => { return of(.Bool(false)) }
+        "null" => { return of(.Null) }
+        "NaN" | "Infinity" => { fail Bad { message: "`$word` is not supported here" } }
+        _ => {}
+    }
+    reader.named(context, move word)?
+}
+
+priv fn Reader.word(mut reader: Reader) -> str {
+    let from = reader.at
+    while reader.at < reader.src.len() && is_word(reader.peek()) { reader.at += 1 }
+    reader.src[from..reader.at].clone()
+}
+
+priv fn Reader.quoted(mut reader: Reader) -> str fails { Bad } {
+    reader.at += 1
+    let out = ""
+    let from = reader.at
+    while reader.at < reader.src.len() {
+        if reader.peek() == '\'' {
+            out.push(reader.src[from..reader.at])
+            if reader.peek2() != '\'' {
+                reader.at += 1
+                return out
+            }
+            out.push("'")
+            reader.at += 2
+            from = reader.at
+        } else {
+            reader.at += 1
+        }
+    }
+    fail Bad { message: "a quoted text is never closed" }
+}
+
+priv fn Reader.numeral(mut reader: Reader) -> f64 fails { Bad } {
+    let from = reader.at
+    reader.at += 1
+    while reader.at < reader.src.len() {
+        let ch = reader.peek()
+        let prev = reader.src.byte(reader.at - 1)
+        let sign = (ch == '-' || ch == '+') && (prev == 'e' || prev == 'E')
+        if !(is_word(ch) && ch != '-') && ch != '.' && !sign { break }
+        reader.at += 1
+    }
+    let t: str = reader.src[from..reader.at].clone()
+    let radix: u8 = if t.starts_with("0x") { 16 } else if t.starts_with("0o") { 8 } else { 10 }
+    if radix != 10 {
+        let n = std.num.parse_u64_radix(t[2..], radix) catch { _ => { fail Bad { message: "`$t` is not a number" } } }
+        return n.to_f64()
+    }
+    let body: str = if t.starts_with("+") { t[1..].clone() } else { t.clone() }
+    std.num.parse_f64(body) catch { _ => { fail Bad { message: "`$t` is not a number" } } }
+}
+
+/// Reads `.name`, `.*` and `['name']` after a context name, then looks the whole path up.
+priv fn Reader.named(mut reader: Reader, context: actions_view.context.Scope, move root: str) -> Outcome fails { Bad } {
+    let base = std.text.ascii_lower_str(root)
+    match base {
+        "github" | "needs" | "vars" | "inputs" => {}
+        "matrix" | "strategy" => if context.level == .JobIf {
+            fail Bad { message: "`$base` cannot be used in a job's `if`: GitHub checks it before the matrix exists", sure: true }
+        },
+        "env" | "steps" | "job" | "runner" if context.level == .Step => {}
+        "secrets" if context.level == .Env => {}
+        "env" | "secrets" | "steps" | "job" | "runner" | "jobs" => { fail Bad { message: "`$base` is not available in this place, GitHub rejects the workflow", sure: true } }
+        _ => { fail Bad { message: "`$root` is not a known context" } }
+    }
+    let path = move root
+    let fixed = true
+    loop {
+        reader.space()
+        let ch = reader.peek()
+        if ch == '.' {
+            reader.at += 1
+            reader.space()
+            if reader.peek() == '*' {
+                reader.at += 1
+                path.push(".*")
+            } else {
+                let w = reader.word()
+                if w.is_empty() { fail Bad { message: "a name is missing after a dot" } }
+                path.push(".")
+                path.push(w)
+            }
+        } else if ch == '[' {
+            reader.at += 1
+            if reader.eat("*") {
+                path.push(".*")
+            } else {
+                let k = reader.any(context)?
+                if k.value is .Str(s) {
+                    path.push(".")
+                    path.push(s)
+                } else {
+                    fixed = false
+                    path.push(".?")
+                }
+            }
+            if !reader.eat("]") { fail Bad { message: "a square bracket is never closed" } }
+        } else {
+            break
+        }
+    }
+    let v: actions_view.context.Value = if fixed { actions_view.context.lookup(context, path) } else { .Unknown }
+    if as_text(v) is .Some(s) {
+        let fact = match v {
+            .Null => "`$path` is empty",
+            .Str(_) => if s.is_empty() { "`$path` is empty" } else { "`$path` is '$s'" },
+            _ => "`$path` is $s",
+        }
+        if !reader.facts.contains(fact) { reader.facts.push(move fact) }
+    }
+    let e = of(move v)
+    if e.truth == .Maybe { e.missing = [context.key(path)] }
+    e.path = move path
+    e
+}
+
+/// Reads into a JSON result, as in `fromJSON(...).name`.
+priv fn Reader.postfix(mut reader: Reader, context: actions_view.context.Scope, move start: Outcome) -> Outcome fails { Bad } {
+    let cur = move start
+    loop {
+        reader.space()
+        let ch = reader.peek()
+        if ch != '.' && ch != '[' { break }
+        reader.at += 1
+        reader.space()
+        let key: actions_view.context.Value = .Unknown
+        if reader.peek() == '*' {
+            reader.at += 1
+        } else if ch == '.' {
+            key = .Str(reader.word())
+        } else {
+            let k = reader.any(context)?
+            key = k.value
+        }
+        if ch == '[' && !reader.eat("]") { fail Bad { message: "a square bracket is never closed" } }
+        let found: actions_view.context.Value = .Unknown
+        if cur.value is .Json(j) {
+            if key is .Str(s) && j.is_object() {
+                found = if j.get_view(s) is .Some(x) { actions_view.context.from_json(x) } else { .Null }
+            } else if key is .Num(n) && j.is_array() && n >= 0.0 {
+                found = if j.at_view(n.to_u64()) is .Some(x) { actions_view.context.from_json(x) } else { .Null }
+            }
+        }
+        let missing = cur.missing.clone()
+        cur = of(move found)
+        cur.missing = move missing
+    }
+    cur
+}
+
+priv fn unknown_of(args: Vec<Outcome>) -> Outcome {
+    let e = Outcome { value: .Unknown, truth: .Maybe }
+    for a in args { e.missing = join_missing(e, a) }
+    e
+}
+
+priv fn search(args: Vec<Outcome>, how: str) -> Outcome {
+    if args[0].value is .Json(j) {
+        if how != "contains" || !j.is_array() { return unknown_of(args) }
+        let t: actions_view.glob.Answer = .No
+        for i in 0..j.len() {
+            if j.at_view(i) is .Some(x) { t = actions_view.glob.either(t, equal(actions_view.context.from_json(x), args[1].value)) }
+        }
+        let u = unknown_of(args)
+        return from_tri(t, u.missing.clone())
+    }
+    let .Some(a) = as_text(args[0].value) else { return unknown_of(args) }
+    let .Some(b) = as_text(args[1].value) else { return unknown_of(args) }
+    let x = std.text.ascii_lower_str(a)
+    let y = std.text.ascii_lower_str(b)
+    let hit = match how {
+        "contains" => x.contains(y),
+        "startswith" => x.starts_with(y),
+        _ => x.ends_with(y),
+    }
+    from_tri(actions_view.glob.answer(hit), [])
+}
+
+priv fn format(args: Vec<Outcome>) -> Outcome fails { Bad } {
+    let .Some(f) = as_text(args[0].value) else { return unknown_of(args) }
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < f.len() {
+        let ch = f.byte(i)
+        if ch != '{' && ch != '}' {
+            i += 1
+            continue
+        }
+        out.push(f[from..i])
+        if i + 1 < f.len() && f.byte(i + 1) == ch {
+            out.push(if ch == '{' { "{" } else { "}" })
+            i += 2
+        } else {
+            let end = f.find_from("}", i) catch { NotFound { .. } => { fail Bad { message: "`format` has an unclosed brace" } } }
+            if ch == '}' { fail Bad { message: "`format` has a stray brace" } }
+            let n = std.num.parse_u64(f[i + 1..end]) catch { _ => { fail Bad { message: "`format` has a bad placeholder" } } }
+            if n + 1 >= args.len() { fail Bad { message: "`format` names a value that is not given" } }
+            let .Some(s) = as_text(args[n + 1].value) else { return unknown_of(args) }
+            out.push(s)
+            i = end + 1
+        }
+        from = i
+    }
+    out.push(f[from..])
+    of(.Str(move out))
+}
+
+priv fn join(args: Vec<Outcome>) -> Outcome {
+    let sep = ","
+    if args.len() > 1 {
+        let .Some(s) = as_text(args[1].value) else { return unknown_of(args) }
+        sep = move s
+    }
+    if args[0].value is .Json(j) {
+        if !j.is_array() { return unknown_of(args) }
+        let parts: Vec<str> = []
+        for i in 0..j.len() {
+            if j.at_view(i) is .Some(x) {
+                let .Some(s) = as_text(actions_view.context.from_json(x)) else { return unknown_of(args) }
+                parts.push(move s)
+            }
+        }
+        return of(.Str(std.text.join(parts, sep)))
+    }
+    let .Some(one) = as_text(args[0].value) else { return unknown_of(args) }
+    of(.Str(move one))
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#functions
+priv fn Reader.call(mut reader: Reader, context: actions_view.context.Scope, name: str) -> Outcome fails { Bad } {
+    let args: Vec<Outcome> = []
+    if !reader.eat(")") {
+        loop {
+            args.push(reader.any(context)?)
+            if reader.eat(")") { break }
+            if !reader.eat(",") { fail Bad { message: "`$name` is missing a comma or a closing bracket" } }
+        }
+    }
+    let fname = std.text.ascii_lower_str(name)
+    let n = args.len()
+    match fname {
+        "success" | "failure" | "always" | "cancelled" => {
+            if n > 0 { fail Bad { message: "`$name` takes no values" } }
+            reader.status = true
+            let kind = if context.level == .Step { "step" } else { "job" }
+            let fact = match fname {
+                "success" => match context.success { .Yes => "every $kind before it succeeded", .No => "not every $kind before it succeeded", .Maybe => "" },
+                "failure" => match context.failure { .Yes => "a $kind before it failed", .No => "no $kind before it failed", .Maybe => "" },
+                "always" => "`always()` ignores earlier results",
+                _ => "the run is not cancelled",
+            }
+            if !fact.is_empty() && !reader.facts.contains(fact) { reader.facts.push(fact.clone()) }
+            return match fname {
+                "success" => from_tri(context.success, ["success()"]),
+                "failure" => from_tri(context.failure, ["failure()"]),
+                "always" => of(.Bool(true)),
+                _ => of(.Bool(false)),
+            }
+        }
+        "contains" | "startswith" | "endswith" => {
+            if n != 2 { fail Bad { message: "`$name` takes two values" } }
+            return search(args, fname)
+        }
+        "format" => {
+            if n < 2 { fail Bad { message: "`format` takes at least two values" } }
+            return format(args)?
+        }
+        "join" => {
+            if n == 0 || n > 2 { fail Bad { message: "`join` takes one or two values" } }
+            return join(args)
+        }
+        "fromjson" => {
+            if n != 1 { fail Bad { message: "`fromJSON` takes one value" } }
+            let .Some(s) = as_text(args[0].value) else { return unknown_of(args) }
+            let v = std.json.Value.parse(s) catch { _ => { fail Bad { message: "`fromJSON` was given text that is not JSON" } } }
+            return of(actions_view.context.from_json(v))
+        }
+        "case" => {
+            if n < 3 || n % 2 == 0 { fail Bad { message: "`case` takes pairs of a test and a value, then a default" } }
+            let i: u64 = 0
+            while i + 1 < n {
+                match args[i].truth {
+                    .Yes => { return of(args[i + 1].value.clone()) }
+                    .Maybe => { return unknown_of(args) }
+                    .No => {}
+                }
+                i += 2
+            }
+            return of(args[n - 1].value.clone())
+        }
+        "tojson" => { return unknown_of(args) }
+        "hashfiles" if context.level == .Step => { return unknown_of(args) }
+        "hashfiles" => { fail Bad { message: "`hashFiles` is not available in this place, GitHub rejects the workflow", sure: true } }
+        _ => { fail Bad { message: "`$name` is not a function this reader knows" } }
+    }
+}
+
+/// Evaluates one whole expression, without `${{ }}` around it.
+pub fn evaluate(mut reader: Reader, context: actions_view.context.Scope) -> Outcome fails { Bad } {
+    if reader.src.len() > MAX_LEN { fail Bad { message: "the condition is too long for this reader" } }
+    let e = reader.any(context)?
+    reader.space()
+    if reader.at < reader.src.len() { fail Bad { message: "this reader stopped before the end of the condition" } }
+    e
+}
+
+/// What a scalar holds: plain text, one whole `${{ }}`, or a mix of both.
+pub enum Shape { Plain, Whole { inner: str }, Mixed }
+
+pub fn shape(s: str) -> Shape {
+    let open = s.find("$${{") catch { NotFound { .. } => { return .Plain } }
+    let close = s.find_from("}}", open) catch { NotFound { .. } => { return .Mixed } }
+    if open == 0 && close + 2 == s.len() { return .Whole(s[3..close].trim()) }
+    .Mixed
+}

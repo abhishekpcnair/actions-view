@@ -1,0 +1,165 @@
+namespace actions_view.plan
+
+/// One letter per job in file order: run, failed, skipped, unknown (`?`), idle (`-`).
+priv fn states(p: Plan) -> str {
+    if !p.error.is_empty() { return "invalid" }
+    let out = ""
+    for j in p.jobs {
+        out.push(match j.state { "run" => "r", "failed" => "f", "skipped" => "s", "unknown" => "?", _ => "-" })
+    }
+    out
+}
+
+priv fn go(jobs: str, failed: str) -> Plan {
+    let r = actions_view.request.Request { workflow: "on: push\njobs:\n$jobs" }
+    if !failed.is_empty() { r.failed = failed.split(" ") }
+    make(r)
+}
+
+priv fn ask(jobs: str, failed: str) -> str { states(go(jobs, failed)) }
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-requiring-successful-dependent-jobs
+test "a failure or skip stops the jobs that need it" {
+    let y = "  job1: {}\n  job2: { needs: job1 }\n  job3: { needs: [job1, job2] }\n"
+    assert ask(y, "") == "rrr"
+    assert ask(y, "job1") == "fss"
+    assert ask(y, "job2") == "rfs"
+    assert ask("  a: { if: false }\n  b: { needs: a }\n  c: { needs: b }\n", "") == "sss"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-not-requiring-successful-dependent-jobs
+test "always runs after a failure" {
+    let y = "  job1: {}\n  job2: { needs: job1 }\n  job3:\n    if: $${{ always() }}\n    needs: [job1, job2]\n"
+    assert ask(y, "job1") == "fsr"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds
+test "a skip travels past a job that ran with always" {
+    let y = "  a: { if: false }\n  b: { needs: a, if: always() }\n  c: { needs: b }\n"
+    assert ask(y, "") == "srs"
+    assert go(y, "").jobs[2].reason.contains("earlier in the chain")
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+test "a condition without a status check still needs success" {
+    let y = "  a: {}\n  b:\n    needs: a\n    if: github.event_name == 'push'\n"
+    assert ask(y, "") == "rr"
+    assert ask(y, "a") == "fs"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#failure
+test "failure sees any ancestor" {
+    let y = "  a: {}\n  b: { needs: a }\n  c: { needs: b, if: failure() }\n  d: { needs: b, if: '!cancelled()' }\n"
+    assert ask(y, "a") == "fsrr"
+    assert ask(y, "") == "rrsr"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context
+test "needs results in a condition" {
+    let y = "  a: {}\n  b:\n    needs: a\n    if: always() && needs.a.result == 'failure'\n"
+    assert ask(y, "a") == "fr"
+    assert ask(y, "") == "rs"
+}
+
+test "unknown spreads down, and only as far as it matters" {
+    let y = "  a: { if: vars.X == '1' }\n  b: { needs: a }\n  c: { needs: a, if: always() }\n  d: { needs: a, if: failure() }\n"
+    // `a` runs or is skipped. Neither is a failure, so `d` is settled.
+    assert ask(y, "") == "??rs"
+    assert ask(y, "a") == "??r?"
+    let p = go(y, "")
+    assert p.jobs[0].missing[0] == "vars.X"
+    assert p.jobs[1].reason.contains("`a`")
+}
+
+test "a filled-in output settles the job" {
+    let y = "  a: {}\n  b: { needs: a, if: needs.a.outputs.src == 'true' }\n"
+    let r = actions_view.request.Request { workflow: "on: push\njobs:\n$y" }
+    assert states(make(r)) == "r?"
+    r.known = [actions_view.request.Pair { key: "needs.a.outputs.src", value: "true" }]
+    assert states(make(r)) == "rr"
+    r.known = [actions_view.request.Pair { key: "needs.a.outputs.src", value: "false" }]
+    assert states(make(r)) == "rs"
+}
+
+// The docs describe `continue-on-error` for the run result, not for what `needs` reports.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idcontinue-on-error
+test "continue-on-error leaves later jobs unknown" {
+    assert ask("  a: { continue-on-error: true }\n  b: { needs: a }\n", "a") == "f?"
+    assert ask("  a: { continue-on-error: false }\n  b: { needs: a }\n", "a") == "fs"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+test "workflows GitHub rejects" {
+    assert ask("  a: { needs: ghost }\n", "") == "invalid"
+    assert ask("  a: { needs: b }\n  b: { needs: a }\n", "") == "invalid"
+    assert ask("  a: { if: env.X == '1' }\n", "") == "invalid"
+    assert ask("  a:\n    if: !cancelled()\n", "") == "invalid"
+    assert ask("  a: {}\n  a: {}\n", "") == "invalid"
+    assert states(make(actions_view.request.Request { workflow: "jobs: { a: {} }" })) == "invalid"
+}
+
+test "text around an expression is unknown" {
+    assert ask("  a:\n    if: $${{ false }} && true\n", "") == "?"
+    assert ask("  a:\n    if: |\n      $${{ false }}\n", "") == "?"
+    assert ask("  a:\n    if: |\n      github.event_name == 'fork'\n", "") == "s"
+}
+
+test "nothing runs when the event does not match" {
+    let r = actions_view.request.Request { workflow: "on: pull_request\njobs:\n  a: {}\n" }
+    let p = make(r)
+    assert p.verdict.state == .No && states(p) == "-"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idif
+test "the condition is checked before the matrix" {
+    let p = go("  a:\n    if: false\n    strategy:\n      matrix:\n        os: [x, y]\n", "")
+    assert states(p) == "s"
+    assert p.jobs[0].legs.labels.len() == 2
+}
+
+test "depth follows the longest path" {
+    let p = go("  a: {}\n  b: { needs: a }\n  c: { needs: [a, b] }\n", "")
+    assert p.jobs[2].depth == 2
+}
+
+test "a list closed at the indent of its key is accepted" {
+    let p = go("  a:\n    strategy:\n      matrix:\n        os: [\n          x,\n          y\n        ]\n    steps:\n      - run: |\n          f() {\n            echo\n          }\n", "")
+    assert p.error == "" && p.jobs[0].legs.labels.len() == 2
+}
+
+test "a job that could not be read fully is unknown, and so is what follows" {
+    assert ask("  a: {}\n  b:\n    needs: { x: a }\n  c: { needs: b }\n", "") == "r??"
+    assert ask("  a: {}\n  b:\n    needs: [[a]]\n", "") == "r?"
+    assert ask("  a: &a { if: false }\n  b:\n    <<: *a\n  c: { needs: b }\n", "") == "s??"
+    assert ask("  a:\n  b: text\n  c: { needs: a }\n", "") == "???"
+    assert ask("  build: {}\n  b: { needs: Build }\n", "") == "r?"
+    assert ask("  a: { needs: gone }\n", "") == "invalid"
+}
+
+test "a strategy that could not be read has an unknown size" {
+    let p = go("  a:\n    strategy: $${{ fromJSON(needs.x.outputs.y) }}\n", "")
+    assert p.jobs[0].has_matrix && !p.jobs[0].legs.known
+}
+
+test "event settings that could not be read are unknown" {
+    for on in ["{ push: [main] }", "{ push: { <<: { branches: [dev] } } }", "{ <<: { push: {} } }"] {
+        let p = make(actions_view.request.Request { workflow: "on: $on\njobs:\n  a: {}\n" })
+        assert p.verdict.state == .Maybe
+    }
+    let fine = make(actions_view.request.Request { workflow: "on: { push: }\njobs:\n  a: {}\n" })
+    assert fine.verdict.state == .Yes
+}
+
+test "a file only this reader refuses is not called invalid" {
+    for y in ["on: push\njobs:\n  <<: { a: {} }\n  b: { needs: a }\n", "<<: { on: push }\njobs:\n  a: {}\n", "on: [push\njobs: {"] {
+        let p = make(actions_view.request.Request { workflow: y.clone() })
+        assert !p.error.is_empty() && p.verdict.state == .Maybe
+    }
+    let twice = make(actions_view.request.Request { workflow: "on: push\non: push\njobs:\n  a: {}\n" })
+    assert twice.verdict.state == .No
+}
+
+test "a job named after a context is still asked about" {
+    let p = go("  my_matrix: {}\n  b: { needs: my_matrix, if: needs.my_matrix.outputs.x }\n", "")
+    assert p.jobs[1].missing.len() == 1
+}

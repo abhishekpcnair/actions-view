@@ -1,0 +1,707 @@
+/// Walks the job graph and gives every job a state and a reason.
+namespace actions_view.plan
+
+const SYNTAX: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax"
+const EXPR: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/expressions"
+const REUSE: str = "https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows"
+
+/// Stands for the caller where a job id would name the doubt. No job id can look like this.
+const CALLER: str = "(caller)"
+/// The top file and up to nine below it.
+/// https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#nesting-reusable-workflows
+const MAX_LEVELS: u64 = 10
+/// Files that call each other several times over would otherwise grow without end.
+const MAX_CALLS: u64 = 200
+const MAX_INNER: u64 = 5_000
+
+pub struct Job {
+    id: str
+    /// The way to it: `call/build` for a job inside the file that `call` uses.
+    path: str = ""
+    parent: str = ""
+    title: str = ""
+    needs: Vec<str> = []
+    uses: str = ""
+    condition: str = ""
+    /// `idle` (workflow did not start), `run`, `failed`, `skipped` or `unknown`.
+    state: str = "idle"
+    /// What later jobs see: `success`, `failure`, `skipped`, `unsettled` (runs or is skipped, but
+    /// did not fail) or `unknown`.
+    result: str = "unknown"
+    reason: str = ""
+    doc: str = ""
+    missing: Vec<str> = []
+    depth: u64 = 0
+    has_matrix: bool = false
+    legs: actions_view.matrix.Legs
+    notes: Vec<str> = []
+    /// Set when part of the job could not be read. Such a job is never given a definite answer.
+    flaw: str = ""
+    steps: Vec<actions_view.step.Step> = []
+    /// The file behind `uses`, and whether the person pasted it.
+    file: str = ""
+    opened: bool = false
+}
+
+pub struct Plan {
+    error: str = ""
+    name: str = ""
+    events: Vec<str> = []
+    inputs: Vec<actions_view.context.Input> = []
+    crons: Vec<str> = []
+    watched: Vec<str> = []
+    /// The activity types of the chosen event, and the first that starts a workflow by default.
+    types: Vec<str> = []
+    usual: str = ""
+    verdict: actions_view.trigger.Verdict
+    jobs: Vec<Job> = []
+}
+
+/// Where each job sits in the list, by id.
+priv fn places(jobs: Vec<Job>) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for i in 0..jobs.len() { out.insert(jobs[i].id.clone(), i) }
+    out
+}
+
+/// Order in which every job comes after the jobs it needs. `.None` on a cycle.
+priv fn order(needs: Vec<Vec<u64>>) -> Option<Vec<u64>> {
+    let waiting: Vec<u64> = []
+    let after: Vec<Vec<u64>> = []
+    for list in needs {
+        waiting.push(list.len())
+        after.push([])
+    }
+    for i in 0..needs.len() { for k in needs[i] { after[k].push(i) } }
+    let out: Vec<u64> = []
+    for i in 0..needs.len() { if waiting[i] == 0 { out.push(i) } }
+    let next: u64 = 0
+    while next < out.len() {
+        let k = out[next]
+        for i in after[k] {
+            waiting[i] -= 1
+            if waiting[i] == 0 { out.push(i) }
+        }
+        next += 1
+    }
+    if out.len() < needs.len() { .None } else { .Some(out) }
+}
+
+priv fn ticked(names: Vec<str>) -> str { actions_view.condition.ticked(names) }
+
+priv fn read_jobs(document: yaml.Doc, node: yaml.NodeId, place: str) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for e in actions_view.node.entries(document, node) {
+        let job = Job { id: e.key.clone(), path: "$place${e.key}", legs: actions_view.matrix.Legs { known: true } }
+        if actions_view.node.child(document, e.node, "name") is .Some(x) { job.title = actions_view.node.text(document, x) }
+        if actions_view.node.child(document, e.node, "uses") is .Some(x) { job.uses = actions_view.node.text(document, x) }
+        if actions_view.node.child(document, e.node, "if") is .Some(x) { job.condition = actions_view.node.text(document, x).trim() }
+        if actions_view.node.child(document, e.node, "needs") is .Some(x) {
+            match actions_view.node.strings(document, x) {
+                .Some(names) => { job.needs = names.clone() }
+                .None => { job.flaw = "Its `needs` is empty or not a plain list of names, so what it waits for is unknown." }
+            }
+        }
+        if !actions_view.node.is_map(document, e.node) { job.flaw = "The job is empty or not a set of keys. GitHub may refuse the file." }
+        if actions_view.node.has_merge(document, e.node) {
+            job.flaw = "It uses a YAML merge key (`<<`), which this simulator does not read."
+        }
+        out.push(move job)
+    }
+    out
+}
+
+/// Status of a job and everything before it, passed on to the jobs that need it.
+struct Past { success: actions_view.glob.Answer = .Yes, failure: actions_view.glob.Answer = .No, blame: str = "", doubt: str = "" }
+
+priv fn what(result: str) -> str { if result == "failure" { "failed" } else { "was skipped" } }
+
+/// Joins what the direct needs pass on. Direct ones give the clearest reason, so they win.
+priv fn before(jobs: Vec<Job>, past: Vec<Past>, needs: Vec<u64>, start: Past) -> Past {
+    let out = start.clone()
+    let direct = ""
+    for k in needs {
+        out.success = actions_view.glob.both(out.success, past[k].success)
+        out.failure = actions_view.glob.either(out.failure, past[k].failure)
+        if out.blame.is_empty() { out.blame = past[k].blame.clone() }
+        if !past[k].doubt.is_empty() { out.doubt = past[k].doubt.clone() }
+        if jobs[k].result == "failure" || jobs[k].result == "skipped" { direct = "`${jobs[k].id}` ${what(jobs[k].result)}" }
+    }
+    if !direct.is_empty() {
+        out.blame = "Skipped because $direct."
+    } else if !out.blame.is_empty() {
+        out.blame = "Skipped because ${out.blame} earlier in the chain. The default check looks at every job before this one, not only at `needs`."
+    }
+    out
+}
+
+/// What the jobs after this one inherit: everything before it, plus its own result.
+priv fn pass_on(past: Vec<Past>, needs: Vec<u64>, job: Job, start: Past) -> Past {
+    let out = start.clone()
+    for k in needs {
+        out.success = actions_view.glob.both(out.success, past[k].success)
+        out.failure = actions_view.glob.either(out.failure, past[k].failure)
+        if out.blame.is_empty() { out.blame = past[k].blame.clone() }
+        if !past[k].doubt.is_empty() { out.doubt = past[k].doubt.clone() }
+    }
+    match job.result {
+        "failure" | "skipped" => {
+            out.success = .No
+            if job.result == "failure" { out.failure = .Yes }
+            if out.blame.is_empty() { out.blame = "`${job.id}` ${what(job.result)}" }
+        }
+        "unknown" | "unsettled" => {
+            out.success = actions_view.glob.both(out.success, .Maybe)
+            if job.result == "unknown" { out.failure = actions_view.glob.either(out.failure, .Maybe) }
+            out.doubt = job.id.clone()
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn doubtful(before: Past) -> str {
+    if before.doubt == CALLER { return "The job that calls this file runs although an earlier job did not succeed. The docs do not say if the jobs inside then count that." }
+    "Depends on `${before.doubt}`, whose result is unknown."
+}
+
+priv fn settle(mut job: Job, state: str, move reason: str, doc: str) {
+    job.state = state.clone()
+    job.result = match state { "run" => "success", "skipped" => "skipped", "unknown" => "unsettled", _ => "unknown" }
+    job.reason = move reason
+    job.doc = doc.clone()
+}
+
+/// Applies the condition. Answers a message when GitHub would reject the workflow.
+priv fn decide(mut job: Job, cond: actions_view.condition.Condition, before: Past, context: actions_view.context.Scope) -> str {
+    let needs_doc = "$SYNTAX#jobsjob_idneeds"
+    let if_doc = "$SYNTAX#jobsjob_idif"
+    let after = if job.needs.len() == 0 { "" } else { " after ${ticked(job.needs)}" }
+    match cond {
+        .Absent => {
+            match before.success {
+                .Yes => settle(mut job, "run", if job.needs.len() == 0 { "Runs right away: no `needs` and no `if`." } else { "Runs$after: everything before it succeeded." }, needs_doc),
+                .No => settle(mut job, "skipped", before.blame.clone(), needs_doc),
+                .Maybe => settle(mut job, "unknown", doubtful(before), needs_doc),
+            }
+            return ""
+        }
+        .Refused(why) => { return "The `if` of job `${job.id}` $why" }
+        .Unclear(why) => {
+            settle(mut job, "unknown", "The `if` $why", if_doc)
+            return ""
+        }
+        .Text(s) => {
+            let w = actions_view.condition.weigh(s, context)
+            if !w.error.is_empty() {
+                if w.sure { return "The `if` of job `${job.id}` is not valid: ${w.error}." }
+                settle(mut job, "unknown", "Could not read the `if`: ${w.error}.", if_doc)
+                return ""
+            }
+            if !w.status && before.success == .No {
+                settle(mut job, "skipped", "${before.blame} Its `if` has no status check such as `always()`.", "$EXPR#status-check-functions")
+                return ""
+            }
+            match w.truth {
+                .Yes => settle(mut job, "run", "Runs$after. Its `if` is true${w.because}.", if_doc),
+                .No => settle(mut job, "skipped", "Skipped. Its `if` is false${w.because}.", if_doc),
+                .Maybe => {
+                    let why = if w.missing.len() > 0 {
+                        "Its `if` depends on ${actions_view.condition.shown(w.missing, context)}, which the workflow file does not tell."
+                    } else if !before.doubt.is_empty() {
+                        doubtful(before)
+                    } else {
+                        "Its `if` uses something this simulator cannot work out."
+                    }
+                    settle(mut job, "unknown", why.clone(), if_doc)
+                    job.missing = w.missing.clone()
+                }
+            }
+            ""
+        }
+    }
+}
+
+/// A job marked as failed. `continue-on-error` hides the failure, and the docs do not say what
+/// `needs` then reports, so later jobs become unknown.
+priv fn fail_job(mut job: Job, document: yaml.Doc, node: yaml.NodeId, reason: str) {
+    job.state = "failed"
+    job.result = "failure"
+    job.reason = reason.clone()
+    if actions_view.node.child(document, node, "continue-on-error") is .Some(x) {
+        if document.as_bool(x) is .Some(false) { return }
+        job.result = "unknown"
+        job.notes.push("`continue-on-error` is set. GitHub's docs do not say what later jobs see in that case, so they show as unknown.")
+    }
+}
+
+priv fn stop(move plan: Plan, error: str) -> Plan {
+    plan.error = error.clone()
+    plan.verdict = actions_view.trigger.Verdict { state: .No, reason: error.clone(), doc: SYNTAX.clone(), invalid: true }
+    for job in mut plan.jobs {
+        job.state = "idle"
+        job.result = "unknown"
+        job.reason = "The workflow file is not valid, so nothing starts."
+        job.missing = []
+        job.steps = []
+        job.notes = []
+    }
+    plan
+}
+
+/// The file may be fine for GitHub, but this simulator cannot read it.
+priv fn unreadable(move plan: Plan, why: str) -> Plan {
+    let out = stop(move plan, why)
+    out.verdict.state = .Maybe
+    out.verdict.invalid = false
+    out
+}
+
+priv fn yaml_problem(e: yaml.Error) -> str {
+    match e.kind {
+        .DuplicateKey => "Line ${e.line}: the same key appears twice.",
+        .InvalidTab => "Line ${e.line}: YAML does not allow tabs for indentation.",
+        _ => "Line ${e.line}: could not be read as YAML (${e.msg}). GitHub's own reader may be more forgiving.",
+    }
+}
+
+/// Many workflows close a multi-line `[` or `{` at the indent of its key. GitHub accepts that but
+/// the strict YAML rules, and the parser used here, do not. Pushing such lines right is harmless.
+priv fn indent_closers(src: str) -> str {
+    let out: Vec<str> = []
+    for line in src.split("\n") {
+        let t = line.trim_start()
+        out.push(if t.starts_with("]") || t.starts_with("}") { "                                        $line" } else { line.clone() })
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn read_yaml(src: str) -> yaml.Doc fails { yaml.Error } {
+    let options = yaml.Options { max_depth: 40, max_nodes: 200_000, max_input_bytes: 2_000_000, max_decoded_bytes: 4_000_000, allow_duplicate_keys: false, validate_aliases: true }
+    yaml.parse_with(src, options) catch {
+        yaml.Error { kind, line, col, offset, msg } => {
+            let first = yaml.Error { kind, line, col, offset, msg: msg.clone() }
+            if kind != yaml.ErrorKind.InvalidIndent && kind != yaml.ErrorKind.Syntax { fail first }
+            yaml.parse_with(indent_closers(src), options) catch { yaml.Error { .. } => { fail first } }
+        }
+    }
+}
+
+pub fn make(request: actions_view.request.Request) -> Plan {
+    let plan = Plan { verdict: actions_view.trigger.Verdict { state: .Maybe, reason: "", doc: "" } }
+    if actions_view.event.find(request.event) is .Some(event) {
+        plan.types = event.types.clone()
+        if event.usual.len() > 0 { plan.usual = event.usual[0].clone() }
+    }
+    if request.workflow.trim().is_empty() { return stop(move plan, "Paste a workflow file to begin.") }
+    let document = read_yaml(request.workflow) catch {
+        e => {
+            let sure = e.kind == yaml.ErrorKind.DuplicateKey || e.kind == yaml.ErrorKind.InvalidTab
+            return if sure { stop(move plan, yaml_problem(e)) } else { unreadable(move plan, yaml_problem(e)) }
+        }
+    }
+    let .Some(top) = document.root_id() else { return stop(move plan, "The file is empty.") }
+    let root = actions_view.node.real(document, top)
+    if !actions_view.node.is_map(document, root) { return stop(move plan, "This does not look like a workflow: the top level is not a set of keys.") }
+    if actions_view.node.child(document, root, "name") is .Some(x) { plan.name = actions_view.node.text(document, x) }
+    let file = outline(document, root, "")
+    plan.jobs = file.jobs.clone()
+    let on = file.on
+    if on is .Some(x) {
+        plan.events = actions_view.trigger.declared(document, x)
+        plan.inputs = actions_view.trigger.inputs(document, x, "workflow_dispatch")
+        plan.crons = actions_view.trigger.crons(document, x) ?? []
+        plan.watched = actions_view.trigger.watched(document, x)
+    }
+    if !file.problem.is_empty() {
+        let why = file.problem.clone()
+        return if file.sure { stop(move plan, why) } else { unreadable(move plan, why) }
+    }
+    let .Some(trigger) = on else { return stop(move plan, "This workflow has no `on`, so nothing can start it.") }
+    plan.verdict = actions_view.trigger.decide(document, trigger, request)
+    if plan.verdict.invalid {
+        let msg = plan.verdict.reason.clone()
+        return stop(move plan, msg)
+    }
+    // Every job gets its own scope, so leave the file texts out of it.
+    let facts = request.clone()
+    facts.workflow = ""
+    facts.called = []
+    let frame = Frame { inputs: chosen(plan.inputs, request) }
+    let budget = Budget { calls: 0, jobs: 0 }
+    let walk = follow(document, root, file, frame, facts, request.called, mut budget)
+    if !walk.problem.is_empty() { return stop(move plan, walk.problem) }
+    if plan.verdict.state == .No {
+        for job in mut plan.jobs {
+            settle(mut job, "idle", "The workflow does not start for this event.", plan.verdict.doc)
+        }
+        return plan
+    }
+    plan.jobs = walk.jobs.clone()
+    plan
+}
+
+/// What the person typed for a manual run. Numbers arrive as text there.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#inputs-context
+priv fn chosen(inputs: Vec<actions_view.context.Input>, request: actions_view.request.Request) -> Vec<actions_view.context.Given> {
+    let out: Vec<actions_view.context.Given> = []
+    for i in inputs {
+        let s = actions_view.request.find(request.inputs, i.name) ?? i.default.clone()
+        let yes = i.kind == "boolean"
+        out.push(actions_view.context.Given { name: i.name.clone(), value: if yes { .Bool(s == "true") } else { .Str(s) }, kind: if yes { "boolean" } else { "string" } })
+    }
+    out
+}
+
+/// A file's jobs with their order, before anything is decided.
+struct Outline {
+    jobs: Vec<Job> = []
+    on: Option<yaml.NodeId> = .None
+    needs: Vec<Vec<u64>> = []
+    sequence: Vec<u64> = []
+    problem: str = ""
+    /// Whether GitHub refuses it too, or only this reader.
+    sure: bool = true
+}
+
+priv fn outline(document: yaml.Doc, root: yaml.NodeId, place: str) -> Outline {
+    let out = Outline {}
+    let merge = "uses a YAML merge key (`<<`), which this simulator does not read."
+    if actions_view.node.has_merge(document, root) { return Outline { problem: "The top level $merge", sure: false } }
+    out.on = actions_view.node.child(document, root, "on")
+    let .Some(jobs_node) = actions_view.node.child(document, root, "jobs") else { return Outline { problem: "This workflow has no `jobs`." } }
+    if actions_view.node.has_merge(document, jobs_node) { return Outline { problem: "The `jobs` section $merge", sure: false } }
+    out.jobs = read_jobs(document, jobs_node, place)
+    if out.jobs.len() == 0 { return Outline { problem: "This workflow has no `jobs`." } }
+    let at = places(out.jobs)
+    let lower = Map.new<str, str>()
+    for job in out.jobs {
+        let low = std.text.ascii_lower_str(job.id)
+        if !lower.contains(low) { lower.insert(move low, job.id.clone()) }
+    }
+    for job in mut out.jobs {
+        for i in 0..job.needs.len() {
+            if at.contains(job.needs[i]) { continue }
+            if lower.lookup(std.text.ascii_lower_str(job.needs[i])) is .Some(id) {
+                job.flaw = "It needs `${job.needs[i]}`, but the job is written `$id`. The docs do not say if that counts."
+                job.needs[i] = id.clone()
+            }
+        }
+    }
+    for job in out.jobs {
+        let list: Vec<u64> = []
+        for n in job.needs {
+            let .Some(k) = at.lookup(n) else {
+                out.problem = "Job `${job.id}` needs `$n`, which does not exist."
+                return out
+            }
+            list.push(k)
+        }
+        out.needs.push(move list)
+    }
+    let .Some(sequence) = order(out.needs) else {
+        out.problem = "Some jobs need each other in a circle, so none of them can start."
+        return out
+    }
+    for i in sequence {
+        let deep: u64 = 0
+        for k in out.needs[i] { deep = std.num.max(deep, out.jobs[k].depth + 1) }
+        out.jobs[i].depth = deep
+    }
+    out.sequence = sequence.clone()
+    out
+}
+
+/// Where a file's jobs run: at the top, or inside a job that calls the file.
+struct Frame {
+    place: str = ""
+    called: bool = false
+    inputs: Vec<actions_view.context.Given> = []
+    /// What the jobs without `needs` inherit.
+    start: Past = Past {}
+    /// Set for a file from another repository: `./` in it means that repository, at that ref.
+    home: str = ""
+    at: str = ""
+    /// The files that led here.
+    trail: Vec<str> = []
+}
+
+/// Counts over all files of one run.
+@derive(Copy)
+struct Budget { calls: u64, jobs: u64 }
+
+struct Walk { jobs: Vec<Job> = [], problem: str = "" }
+
+/// Gives every job a state. Jobs of a called file come right after the job that calls it.
+priv fn follow(document: yaml.Doc, root: yaml.NodeId, file: Outline, frame: Frame, facts: actions_view.request.Request, called: Vec<actions_view.request.Pair>, mut budget: Budget) -> Walk {
+    let jobs = file.jobs.clone()
+    let past: Vec<Past> = []
+    let inside: Vec<Vec<Job>> = []
+    for _j in jobs {
+        past.push(Past {})
+        inside.push([])
+    }
+    let .Some(jobs_node) = actions_view.node.child(document, root, "jobs") else { return Walk {} }
+    let nodes = actions_view.node.entries(document, jobs_node)
+    for i in file.sequence {
+        let job = jobs[i].clone()
+        let node = nodes[i].node
+        let earlier = before(jobs, past, file.needs[i], frame.start)
+        let needs: Vec<actions_view.context.Need> = []
+        for k in file.needs[i] { needs.push(actions_view.context.Need { id: jobs[k].id.clone(), result: jobs[k].result.clone() }) }
+        let context = actions_view.context.Scope {
+            request: facts.clone(), inputs: frame.inputs.clone(), needs: move needs, success: earlier.success, failure: earlier.failure
+            called: frame.called, place: frame.place.clone(), job_place: "${job.path}/"
+        }
+        if job.flaw.is_empty() {
+            let problem = decide(mut job, actions_view.condition.read(document, node), earlier, context)
+            if !problem.is_empty() { return Walk { problem: move problem } }
+        } else {
+            settle(mut job, "unknown", job.flaw.clone(), "$SYNTAX#jobs")
+            job.result = "unknown"
+        }
+        expand(document, node, mut job, context)
+        let failed = facts.failed.contains(job.path)
+        if job.uses.is_empty() {
+            let report = actions_view.step.run(document, root, node, job.legs, context, job.path)
+            if !report.problem.is_empty() { return Walk { problem: "In job `${job.id}`: ${report.problem}" } }
+            if job.state == "run" || job.state == "unknown" {
+                job.steps = report.steps.clone()
+                if !report.flaw.is_empty() { job.notes.push(report.flaw.clone()) }
+                if failed {
+                    if job.state == "run" {
+                        fail_job(mut job, document, node, "You marked this job as failed.")
+                        for step in mut job.steps {
+                            step.state = "unknown"
+                            step.reason = "You failed the whole job, not one step."
+                            step.missing = []
+                        }
+                    } else {
+                        job.result = "unknown"
+                    }
+                } else if report.result != "success" {
+                    if job.state == "run" && report.result == "failure" { fail_job(mut job, document, node, report.reason) } else { job.result = "unknown" }
+                }
+            }
+        } else {
+            let inner = enter(document, node, mut job, context, frame, earlier, facts, called, mut budget)
+            if !inner.problem.is_empty() { return inner }
+            if !job.opened && failed {
+                if job.state == "run" { fail_job(mut job, document, node, "You marked this job as failed.") } else if job.state == "unknown" { job.result = "unknown" }
+            }
+            inside[i] = inner.jobs.clone()
+        }
+        past[i] = pass_on(past, file.needs[i], job, frame.start)
+        jobs[i] = move job
+    }
+    let out = Walk {}
+    for i in 0..jobs.len() {
+        out.jobs.push(jobs[i].clone())
+        for job in inside[i] { out.jobs.push(job.clone()) }
+    }
+    out
+}
+
+priv fn expand(document: yaml.Doc, node: yaml.NodeId, mut job: Job, context: actions_view.context.Scope) {
+    let .Some(s) = actions_view.node.child(document, node, "strategy") else { return }
+    if !actions_view.node.is_map(document, s) || actions_view.node.has_merge(document, s) {
+        job.has_matrix = true
+        job.legs = actions_view.matrix.Legs { known: false, why: "The `strategy` could not be read, so the number of jobs is unknown." }
+        return
+    }
+    let .Some(m) = actions_view.node.child(document, s, "matrix") else { return }
+    job.has_matrix = true
+    job.legs = actions_view.matrix.read(document, m, context)
+    if job.state != "run" && job.state != "unknown" { return }
+    for x in actions_view.condition.askable(job.legs.missing) { if !job.missing.contains(x) { job.missing.push(x.clone()) } }
+    if job.legs.invalid {
+        job.state = "unknown"
+        job.result = "unknown"
+        job.reason = job.legs.why.clone()
+        job.doc = "$SYNTAX#jobsjob_idstrategymatrix"
+    }
+}
+
+/// `./` and `$$/` mean the repository of the file they are in, at the same commit.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses
+priv fn resolve(uses: str, frame: Frame) -> str {
+    let short = uses.trim()
+    let near = short.starts_with("./") || short.starts_with("$$/")
+    if !near { return short }
+    let rest: str = short[2..].clone()
+    if frame.home.is_empty() { "./$rest" } else { "${frame.home}/$rest${frame.at}" }
+}
+
+/// Simulates the file that a job calls, when the person pasted it.
+priv fn enter(document: yaml.Doc, node: yaml.NodeId, mut job: Job, context: actions_view.context.Scope, frame: Frame, earlier: Past, facts: actions_view.request.Request, called: Vec<actions_view.request.Pair>, mut budget: Budget) -> Walk {
+    job.file = resolve(job.uses, frame)
+    if frame.trail.contains(job.file) { return Walk { problem: "`${job.file}` ends up calling itself, which GitHub does not allow." } }
+    if frame.trail.len() + 2 > MAX_LEVELS { return Walk { problem: "The files call each other more than $MAX_LEVELS levels deep, the GitHub limit." } }
+    let source = actions_view.request.find(called, job.file) ?? ""
+    if source.trim().is_empty() { return Walk {} }
+    let ours = "This simulator could not read `${job.file}`"
+    if budget.calls >= MAX_CALLS || budget.jobs >= MAX_INNER {
+        job.notes.push("Too many called files to follow them all, so the jobs inside are not shown.")
+        return Walk {}
+    }
+    budget.calls += 1
+    let theirs = read_yaml(source) catch {
+        e => {
+            if e.kind == yaml.ErrorKind.DuplicateKey || e.kind == yaml.ErrorKind.InvalidTab { return Walk { problem: "In `${job.file}`: ${yaml_problem(e)}" } }
+            job.notes.push("$ours. ${yaml_problem(e)}")
+            return Walk {}
+        }
+    }
+    let .Some(top) = theirs.root_id() else { return Walk {} }
+    let root = actions_view.node.real(theirs, top)
+    if !actions_view.node.is_map(theirs, root) { return Walk { problem: "`${job.file}` does not look like a workflow." } }
+    let file = outline(theirs, root, "${job.path}/")
+    if !file.problem.is_empty() {
+        if file.sure { return Walk { problem: "In `${job.file}`: ${file.problem}" } }
+        job.notes.push("$ours. ${file.problem}")
+        return Walk {}
+    }
+    budget.jobs += file.jobs.len()
+    let .Some(on) = file.on else { return Walk { problem: "`${job.file}` has no `on: workflow_call`, so it cannot be called." } }
+    if actions_view.node.has_merge(theirs, on) {
+        job.notes.push("$ours. Its `on` section uses a YAML merge key (`<<`).")
+        return Walk {}
+    }
+    if !actions_view.trigger.declared(theirs, on).contains("workflow_call") { return Walk { problem: "`${job.file}` has no `on: workflow_call`, so it cannot be called." } }
+    let given = pass_inputs(document, node, job, context, theirs, on)
+    if !given.problem.is_empty() { return Walk { problem: given.problem.clone() } }
+    let next = Frame { place: "${job.path}/", called: true, inputs: given.inputs.clone(), home: frame.home.clone(), at: frame.at.clone(), trail: frame.trail.clone() }
+    next.trail.push(job.file.clone())
+    if !job.file.starts_with("./") {
+        let cut = job.file.find("/.github/") catch { NotFound { .. } => 0u64 }
+        let mark = job.file.find("@") catch { NotFound { .. } => job.file.len() }
+        next.home = job.file[0..cut].clone()
+        next.at = job.file[mark..].clone()
+    }
+    if earlier.success != .Yes || earlier.failure != .No {
+        next.start = Past {
+            success: if earlier.success == .Yes { .Yes } else { .Maybe }
+            failure: if earlier.failure == .No { .No } else { .Maybe }
+            doubt: CALLER.clone()
+        }
+    }
+    let inner = follow(theirs, root, file, next, facts, called, mut budget)
+    if !inner.problem.is_empty() { return Walk { problem: if inner.problem.starts_with("In `") || inner.problem.starts_with("`") { inner.problem.clone() } else { "In `${job.file}`: ${inner.problem}" } } }
+    job.opened = true
+    for x in given.missing { if !job.missing.contains(x) { job.missing.push(x.clone()) } }
+    if job.state == "skipped" { return Walk {} }
+    for x in mut inner.jobs { if x.parent.is_empty() { x.parent = job.path.clone() } }
+    sum_up(mut job, mut inner.jobs)
+    inner
+}
+
+/// The caller ends the way the jobs inside do.
+priv fn sum_up(mut job: Job, mut inner: Vec<Job>) {
+    let failed = ""
+    let unknown = false
+    let unsettled = false
+    let ran = false
+    for x in inner {
+        if x.parent != job.path { continue }
+        match x.result {
+            "failure" => { failed = x.id.clone() }
+            "unknown" => { unknown = true }
+            "unsettled" => { unsettled = true }
+            "success" => { ran = true }
+            _ => {}
+        }
+    }
+    if job.state == "unknown" {
+        for x in mut inner {
+            if x.state == "skipped" || x.state == "unknown" { continue }
+            x.state = "unknown"
+            x.reason = "Runs if `${job.id}` does."
+        }
+        if !failed.is_empty() || unknown { job.result = "unknown" }
+        return
+    }
+    if !failed.is_empty() {
+        job.state = "failed"
+        job.result = "failure"
+        job.reason = "The job `$failed` in the called file failed."
+    } else if unknown {
+        job.result = "unknown"
+    } else if !ran {
+        job.result = if unsettled { "unsettled" } else { "unknown" }
+        if !unsettled { job.notes.push("Every job inside is skipped. The docs do not say what later jobs see in that case, so they show as unknown.") }
+    }
+}
+
+struct Passed { inputs: Vec<actions_view.context.Given> = [], missing: Vec<str> = [], problem: str = "" }
+
+/// Matches `with` to the inputs the called file declares.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_callinputs
+priv fn pass_inputs(document: yaml.Doc, node: yaml.NodeId, job: Job, context: actions_view.context.Scope, theirs: yaml.Doc, on: yaml.NodeId) -> Passed {
+    let out = Passed {}
+    let own = context.clone()
+    own.level = .Job
+    // Each matrix job calls the file with its own values. With more than one, they stay open.
+    if job.legs.known {
+        if job.legs.cells.len() == 1 { own.cells = .Some(job.legs.cells[0].clone()) }
+        if job.legs.cells.len() == 0 { own.cells = .Some([]) }
+    }
+    let declared = actions_view.trigger.inputs(theirs, on, "workflow_call")
+    let readable = true
+    let given: Vec<actions_view.node.Entry> = []
+    if actions_view.node.child(document, node, "with") is .Some(x) {
+        readable = actions_view.node.is_map(document, x) && !actions_view.node.has_merge(document, x)
+        given = actions_view.node.entries(document, x)
+    }
+    if readable {
+        for e in given {
+            let found = false
+            for i in declared { if std.text.eq_ignore_ascii_case(i.name, e.key) { found = true } }
+            if !found { return Passed { problem: "Job `${job.id}` passes the input `${e.key}`, which `${job.file}` does not declare." } }
+        }
+    }
+    for i in declared {
+        let value: actions_view.context.Value = .Unknown
+        let passed = false
+        if readable {
+            for e in given {
+                if !std.text.eq_ignore_ascii_case(i.name, e.key) { continue }
+                passed = true
+                let setting = actions_view.condition.setting(document, e.node, own)
+                if !setting.error.is_empty() { return Passed { problem: "The input `${i.name}` of job `${job.id}` is not valid: ${setting.error}." } }
+                value = typed(setting.value, i.kind, actions_view.node.text(document, e.node))
+                for m in setting.missing { if !out.missing.contains(m) { out.missing.push(m.clone()) } }
+            }
+            if !passed {
+                if i.required { return Passed { problem: "Job `${job.id}` does not pass the input `${i.name}`, which `${job.file}` requires." } }
+                value = usual(i)
+            }
+        }
+        out.inputs.push(actions_view.context.Given { name: i.name.clone(), value: move value, kind: i.kind.clone() })
+    }
+    out
+}
+
+/// The value has to fit the declared type. When it does not, GitHub may refuse it, so say nothing.
+priv fn typed(value: actions_view.context.Value, kind: str, written: str) -> actions_view.context.Value {
+    match value {
+        .Bool(b) => if kind == "boolean" { .Bool(b) } else { .Unknown },
+        .Num(n) => if kind == "number" { .Num(n) } else if kind == "string" && actions_view.expr.shape(written) is .Plain { .Str(written.clone()) } else { .Unknown },
+        .Str(s) => if kind == "string" { .Str(s.clone()) } else { .Unknown },
+        _ => .Unknown,
+    }
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_callinputsinput_iddefault
+priv fn usual(input: actions_view.context.Input) -> actions_view.context.Value {
+    if input.default.contains("$${{") { return .Unknown }
+    match input.kind {
+        "boolean" => .Bool(input.default == "true"),
+        "number" => {
+            if input.default.is_empty() { return .Num(0.0) }
+            let n = std.num.parse_f64(input.default) catch { std.Malformed { .. } => { return .Unknown } }
+            .Num(n)
+        }
+        "string" => .Str(input.default.clone()),
+        _ => .Unknown,
+    }
+}

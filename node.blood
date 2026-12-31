@@ -1,0 +1,71 @@
+/// Small helpers over the YAML tree. Every read follows aliases.
+namespace actions_view.node
+
+pub fn real(document: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId { document.resolve(id) ?? id }
+
+pub fn child(document: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    if document.kind(real(document, id)) != yaml.NodeKind.Map { return .None }
+    if document.get(real(document, id), key) is .Some(x) { return .Some(real(document, x)) }
+    .None
+}
+
+pub fn is_map(document: yaml.Doc, id: yaml.NodeId) -> bool { document.kind(id) == yaml.NodeKind.Map }
+
+pub fn is_seq(document: yaml.Doc, id: yaml.NodeId) -> bool { document.kind(id) == yaml.NodeKind.Seq }
+
+pub fn is_scalar(document: yaml.Doc, id: yaml.NodeId) -> bool { document.kind(id) == yaml.NodeKind.Scalar }
+
+pub fn text(document: yaml.Doc, id: yaml.NodeId) -> str {
+    if !is_scalar(document, id) { return "" }
+    document.as_str(id) ?? ""
+}
+
+/// Direct children in order. For a map this alternates key, value.
+pub fn children(document: yaml.Doc, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let cur = document.first_child(id)
+    while cur is .Some(x) {
+        out.push(x)
+        cur = document.next_child(id, x)
+    }
+    out
+}
+
+pub struct Entry { key: str, node: yaml.NodeId }
+
+pub fn entries(document: yaml.Doc, id: yaml.NodeId) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if !is_map(document, id) { return out }
+    let kids = children(document, id)
+    let i: u64 = 0
+    while i + 1 < kids.len() {
+        out.push(Entry { key: text(document, real(document, kids[i])), node: real(document, kids[i + 1]) })
+        i += 2
+    }
+    out
+}
+
+/// One scalar, or a list of scalars. `.None` for anything else.
+pub fn strings(document: yaml.Doc, id: yaml.NodeId) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if is_scalar(document, id) {
+        if document.is_null(id) { return .None }
+        out.push(text(document, id))
+        return .Some(out)
+    }
+    if !is_seq(document, id) { return .None }
+    for k in children(document, id) {
+        let r = real(document, k)
+        if !is_scalar(document, r) { return .None }
+        out.push(text(document, r))
+    }
+    .Some(out)
+}
+
+/// Merge keys (`<<`) are not applied, so whatever they would add is missing from the tree.
+pub fn has_merge(document: yaml.Doc, id: yaml.NodeId) -> bool {
+    for e in entries(document, id) { if e.key == "<<" { return true } }
+    false
+}
+
+pub fn has_tag(document: yaml.Doc, id: yaml.NodeId) -> bool { document.tag(id) is .Some(_) }

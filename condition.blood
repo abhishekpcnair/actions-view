@@ -1,0 +1,95 @@
+/// The `if` of a job or a step: how it is written, and what it comes to.
+namespace actions_view.condition
+
+pub enum Condition { Absent, Text { s: str }, Unclear { why: str }, Refused { why: str } }
+
+pub fn read(document: yaml.Doc, owner: yaml.NodeId) -> Condition {
+    let .Some(x) = actions_view.node.child(document, owner, "if") else { return .Absent }
+    if actions_view.node.has_tag(document, x) {
+        return .Refused("starts with a bare `!`, which YAML reads as a tag. Put the condition in quotes or in `$${{ }}`.")
+    }
+    if !actions_view.node.is_scalar(document, x) { return .Refused("is not a single value.") }
+    if document.is_null(x) { return .Unclear("is empty.") }
+    let s = actions_view.node.text(document, x)
+    match actions_view.expr.shape(s) {
+        .Plain => .Text(move s),
+        .Whole(inner) => .Text(inner.clone()),
+        .Mixed => .Unclear("has text outside `$${{ }}`, often just a line break. GitHub then usually sees plain text, which counts as true, so check it by hand."),
+    }
+}
+
+/// `status` tells whether a check such as `always()` was used. Without one GitHub adds `success()`.
+/// `error` is set when the text could not be read, and `sure` when GitHub refuses it too.
+pub struct Weighed {
+    truth: actions_view.glob.Answer = .Maybe
+    status: bool = false
+    because: str = ""
+    missing: Vec<str> = []
+    error: str = ""
+    sure: bool = false
+}
+
+pub fn weigh(s: str, context: actions_view.context.Scope) -> Weighed {
+    let reader = actions_view.expr.Reader { src: s.clone() }
+    let e = actions_view.expr.evaluate(mut reader, context) catch {
+        actions_view.expr.Bad { message, sure } => { return Weighed { error: message.clone(), sure } }
+    }
+    let facts = std.text.join(reader.facts, ", ")
+    Weighed {
+        truth: if reader.status { e.truth } else { actions_view.glob.both(context.success, e.truth) }
+        status: reader.status
+        because: if facts.is_empty() { "" } else { ": $facts" }
+        missing: askable(e.missing)
+    }
+}
+
+/// Whether a path such as `matrix.os` or `build/matrix.os` starts in the given context.
+priv fn within(path: str, context: str) -> bool { path.starts_with(context) || path.contains("/$context") }
+
+/// Paths the page can ask the person for.
+pub fn askable(missing: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in missing {
+        let asked = m.contains(".") && !m.contains(".?") && !m.ends_with(".result") && !m.ends_with(".outcome") && !m.ends_with(".conclusion")
+        if asked && !within(m, "secrets.") && !within(m, "matrix.") && !out.contains(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+pub fn ticked(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names { out.push("`$n`") }
+    std.text.join(out, ", ")
+}
+
+/// The asked paths as the file writes them.
+pub fn shown(missing: Vec<str>, context: actions_view.context.Scope) -> str {
+    let out: Vec<str> = []
+    for m in missing { out.push(context.bare(m)) }
+    ticked(out)
+}
+
+/// A setting that may hold an expression, such as `with` or `env`. `.Unknown` when it cannot be told.
+pub struct Setting { value: actions_view.context.Value, missing: Vec<str> = [], error: str = "" }
+
+pub fn setting(document: yaml.Doc, id: yaml.NodeId, context: actions_view.context.Scope) -> Setting {
+    if !actions_view.node.is_scalar(document, id) || actions_view.node.has_tag(document, id) { return Setting { value: .Unknown } }
+    let s = actions_view.node.text(document, id)
+    match actions_view.expr.shape(s) {
+        .Mixed => Setting { value: .Unknown },
+        .Whole(inner) => {
+            let reader = actions_view.expr.Reader { src: inner.clone() }
+            let e = actions_view.expr.evaluate(mut reader, context) catch { actions_view.expr.Bad { message, sure } => { return Setting { value: .Unknown, error: if sure { message.clone() } else { "" } } } }
+            // A result with a known truth but no known value stays unknown here.
+            Setting { value: e.value.clone(), missing: askable(e.missing) }
+        }
+        .Plain => {
+            if document.scalar_style(id) != yaml.ScalarStyle.Plain { return Setting { value: .Str(move s) } }
+            if document.is_null(id) { return Setting { value: .Null } }
+            if document.as_bool(id) is .Some(b) { return Setting { value: .Bool(b) } }
+            if document.as_i64(id) is .Some(n) { return Setting { value: .Num(n.to_f64()) } }
+            if document.as_f64(id) is .Some(n) { return Setting { value: .Num(n) } }
+            Setting { value: .Str(move s) }
+        }
+    }
+}

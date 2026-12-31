@@ -1,0 +1,293 @@
+/// What an expression may look up, and what it finds.
+namespace actions_view.context
+
+pub enum Value {
+    Null
+    Bool { b: bool }
+    Num { n: f64 }
+    Str { s: str }
+    Json { v: std.json.Value }
+    /// The workflow file and the page do not say.
+    Unknown
+}
+
+/// An earlier job in `needs`, or an earlier step with an `id`. `result` is `success`, `failure`,
+/// `skipped`, `unsettled` or `unknown`. Only steps have an `outcome` that can differ from it.
+pub struct Need { id: str, result: str, outcome: str = "" }
+
+/// An input as the workflow file declares it.
+pub struct Input { name: str, kind: str, default: str = "", required: bool = false, options: Vec<str> = [], about: str = "" }
+
+/// A name with the value it has in this run.
+pub struct Given { name: str, value: Value, kind: str = "string" }
+
+/// Which key of the file an expression sits in. That decides what it may look up.
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+@derive(Copy, Eq)
+pub enum Level { JobIf, Job, Env, Step }
+
+pub struct Scope {
+    request: actions_view.request.Request
+    inputs: Vec<Given>
+    needs: Vec<Need>
+    /// For a job these look at every ancestor, not only at `needs`. For a step, at the steps before it.
+    success: actions_view.glob.Answer = .Yes
+    failure: actions_view.glob.Answer = .No
+    level: Level = .JobIf
+    /// Set inside a called workflow, where `inputs` comes from the caller.
+    called: bool = false
+    /// Where the workflow and the job sit, such as `call/` and `call/build/`. Values the person
+    /// filled in are kept apart by these, because two jobs may use the same names.
+    place: str = ""
+    job_place: str = ""
+    /// The matrix values of one job. `.None` when they are not known.
+    cells: Option<Vec<Given>> = .None
+    env: Vec<Given> = []
+    steps: Vec<Need> = []
+    runner_os: str = ""
+}
+
+pub fn from_json(v: std.json.Value) -> Value {
+    if v.is_null() { return .Null }
+    if v.as_bool() is .Some(b) { return .Bool(b) }
+    if v.as_str() is .Some(s) { return .Str(s) }
+    if v.as_f64() is .Some(n) { return .Num(n) }
+    if v.is_number() { return .Unknown }
+    .Json(v.clone())
+}
+
+priv fn text(s: str) -> Value { .Str(s.clone()) }
+
+/// Blank means the page was not told, so the value is unknown rather than empty.
+priv fn told(s: str) -> Value { if s.is_empty() { .Unknown } else { .Str(s.clone()) } }
+
+priv fn repo_part(full: str, want_owner: bool) -> Value {
+    let parts = full.split("/")
+    if parts.len() != 2 { return .Unknown }
+    if want_owner { .Str(parts[0].clone()) } else { .Str(parts[1].clone()) }
+}
+
+priv fn label_names(request: actions_view.request.Request) -> Value {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..request.labels.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, request.labels[i])
+    }
+    out.push_byte(']')
+    let v = std.json.Value.parse_bytes(out.view_of()) catch { std.json.Bad { .. } => { return .Unknown } }
+    .Json(move v)
+}
+
+/// Whether the payload has this top-level key. An absent key reads as null.
+/// https://docs.github.com/en/webhooks/webhook-events-and-payloads
+priv fn payload_has(request: actions_view.request.Request, key: str) -> actions_view.glob.Answer {
+    let shared = key == "repository" || key == "sender" || key == "organization" || key == "installation" || key == "enterprise"
+    if shared { return .Yes }
+    if (key == "workflow_run" || key == "check_run") && request.event.starts_with("deployment") { return .Maybe }
+    let owners = actions_view.event.owners(key)
+    if owners.len() > 0 { return actions_view.glob.answer(owners.contains(request.event)) }
+    match request.event {
+        "push" => actions_view.glob.answer(key == "ref" || key == "before" || key == "after" || key == "created" || key == "deleted" || key == "forced" || key == "base_ref" || key == "compare" || key == "pusher"),
+        "pull_request" | "pull_request_target" => {
+            if key == "label" { return actions_view.glob.answer(request.action == "labeled" || request.action == "unlabeled") }
+            actions_view.glob.answer(key != "ref")
+        }
+        "workflow_dispatch" => actions_view.glob.answer(key == "ref" || key == "workflow"),
+        _ => .Maybe,
+    }
+}
+
+priv fn payload(request: actions_view.request.Request, p: str) -> Value {
+    let dot = p.find(".") catch { NotFound { .. } => p.len() }
+    match payload_has(request, p[0..dot]) {
+        .No => { return .Null }
+        .Maybe => { if p != "action" && p != "ref" && p != "ref_type" { return .Unknown } }
+        .Yes => {}
+    }
+    match p {
+        "repository.default_branch" => told(request.default_branch),
+        "repository.full_name" => told(request.repository),
+        "repository.name" => repo_part(request.repository, false),
+        "repository.owner.login" => repo_part(request.repository, true),
+        "ref" => match request.event {
+            "create" => text(request.ref_name),
+            "push" | "workflow_dispatch" => told(request.full_ref()),
+            _ => .Unknown,
+        },
+        "ref_type" => if request.event == "create" { text(request.ref_kind) } else { .Unknown },
+        "head_commit.message" => told(request.message),
+        "action" => told(request.action),
+        "schedule" => told(request.cron),
+        "release.tag_name" => told(request.tag),
+        "release.draft" => .Bool(request.draft && request.action != "published" && request.action != "released" && request.action != "prereleased"),
+        "release.prerelease" => .Bool(request.action == "prereleased" || (request.prerelease && request.action != "released")),
+        "workflow_run.name" => told(request.run_name),
+        "workflow_run.head_branch" => told(request.head),
+        "workflow_run.conclusion" => if request.action == "completed" { told(request.conclusion) } else { .Null },
+        "comment.body" => told(request.comment),
+        "issue.pull_request" => if request.event == "issue_comment" && request.on_pull { .Json(.Bool(true)) } else { .Null },
+        "issue.labels.*.name" => label_names(request),
+        "number" | "pull_request.number" => {
+            let n = std.num.parse_f64(request.number) catch { std.Malformed { .. } => { return .Unknown } }
+            .Num(n)
+        }
+        "pull_request.head.ref" => text(request.head),
+        "pull_request.base.ref" => text(request.base),
+        "pull_request.draft" => .Bool(request.draft),
+        "pull_request.merged" => .Bool(request.action == "closed" && request.merged),
+        "pull_request.state" => if request.action == "closed" { .Str("closed") } else { .Str("open") },
+        "pull_request.head.repo.full_name" => if request.fork { .Unknown } else { told(request.repository) },
+        "pull_request.head.repo.owner.login" => if request.fork { .Unknown } else { repo_part(request.repository, true) },
+        "pull_request.head.repo.fork" => if request.fork { .Bool(true) } else { .Unknown },
+        "pull_request.base.repo.full_name" => told(request.repository),
+        "pull_request.labels.*.name" => label_names(request),
+        _ => if p.starts_with("issue.pull_request.") && !(request.event == "issue_comment" && request.on_pull) { .Null } else { .Unknown },
+    }
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+priv fn github(request: actions_view.request.Request, p: str) -> Value {
+    match p {
+        "event_name" => text(request.event),
+        "ref" => told(request.full_ref()),
+        "ref_name" => told(request.short_ref()),
+        "ref_type" => told(request.ref_type()),
+        "base_ref" => if request.is_pr() { text(request.base) } else if request.has_pull() { .Unknown } else { .Str("") },
+        "head_ref" => if request.is_pr() { text(request.head) } else if request.has_pull() { .Unknown } else { .Str("") },
+        "repository" => told(request.repository),
+        "repository_owner" => repo_part(request.repository, true),
+        "actor" => told(request.actor),
+        _ => {
+            if p.starts_with("event.inputs.") {
+                if request.event != "workflow_dispatch" { return .Null }
+                if actions_view.request.find(request.inputs, p[13..]) is .Some(s) { return .Str(s) }
+                return .Unknown
+            }
+            if p.starts_with("event.") { return payload(request, p[6..]) }
+            .Unknown
+        }
+    }
+}
+
+priv fn given(list: Vec<Given>, name: str) -> Option<Value> {
+    for g in list { if std.text.eq_ignore_ascii_case(g.name, name) { return .Some(g.value.clone()) } }
+    .None
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#inputs-context
+priv fn input(context: Scope, name: str) -> Value {
+    if !context.called && context.request.event != "workflow_dispatch" { return .Null }
+    given(context.inputs, name) ?? .Unknown
+}
+
+/// Follows the rest of a dotted path into a nested value.
+priv fn dig(value: Value, path: str) -> Value {
+    let here = value.clone()
+    if path.is_empty() { return here }
+    for name in path.split(".") {
+        if here is .Unknown { return .Unknown }
+        let next: Value = .Null
+        if here is .Json(v) {
+            if v is .Object { keys, values } {
+                for i in 0..keys.len() { if std.text.eq_ignore_ascii_case(keys[i], name) { next = from_json(values[i]) } }
+            } else {
+                next = .Unknown
+            }
+        }
+        here = move next
+    }
+    here
+}
+
+/// Splits `name.rest` at the first dot.
+priv fn cut(p: str) -> u64 { p.find(".") catch { NotFound { .. } => p.len() } }
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#matrix-context
+priv fn cell(context: Scope, p: str) -> Value {
+    let .Some(cells) = context.cells else { return .Unknown }
+    let dot = cut(p)
+    // A key that only `include` adds is absent, and so empty, in the other jobs.
+    let .Some(value) = given(cells, p[0..dot]) else { return .Null }
+    dig(value, if dot < p.len() { p[dot + 1..].clone() } else { "" })
+}
+
+/// A finished job or step. What it reports is known; what it put in `outputs` is not.
+priv fn finished(list: Vec<Need>, p: str, absent: Value) -> Value {
+    let dot = cut(p)
+    if dot == p.len() { return .Unknown }
+    let rest: str = p[dot + 1..].clone()
+    for n in list {
+        if !std.text.eq_ignore_ascii_case(n.id, p[0..dot]) { continue }
+        if rest == "result" || rest == "conclusion" || rest == "outcome" {
+            let word = if rest == "outcome" { n.outcome.clone() } else { n.result.clone() }
+            return if word == "unknown" || word == "unsettled" { .Unknown } else { .Str(move word) }
+        }
+        // Something that was skipped set no outputs.
+        if rest.starts_with("outputs.") && n.result == "skipped" { return .Null }
+        return .Unknown
+    }
+    absent.clone()
+}
+
+/// The key a filled-in value is stored under.
+pub fn Scope.key(context: Scope, path: str) -> str {
+    let p = std.text.ascii_lower_str(path)
+    if p.starts_with("github.") || p.starts_with("vars.") { return path.clone() }
+    if p.starts_with("needs.") || p.starts_with("inputs.") { return "${context.place}$path" }
+    "${context.job_place}$path"
+}
+
+/// The same path as the workflow file writes it.
+pub fn Scope.bare(context: Scope, key: str) -> str {
+    if !context.job_place.is_empty() && key.starts_with(context.job_place) { return key[context.job_place.len()..].clone() }
+    if !context.place.is_empty() && key.starts_with(context.place) { return key[context.place.len()..].clone() }
+    key.clone()
+}
+
+/// A filled-in value arrives as text. Give it the type it would have in the run.
+priv fn filled(context: Scope, p: str, s: str) -> Value {
+    let typed = p.starts_with("github.")
+    if p.starts_with("inputs.") {
+        for g in context.inputs {
+            if std.text.eq_ignore_ascii_case(g.name, p[7..]) {
+                typed = g.kind == "boolean"
+                if g.kind == "number" {
+                    let n = std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => { return .Unknown } }
+                    return .Num(n)
+                }
+            }
+        }
+    }
+    if typed && s == "true" { return .Bool(true) }
+    if typed && s == "false" { return .Bool(false) }
+    .Str(s.clone())
+}
+
+/// Finds a dotted path such as `github.event.action`. What the person filled in only counts when
+/// nothing else tells the value. One box cannot stand for every matrix job, so none is used there.
+pub fn lookup(context: Scope, path: str) -> Value {
+    let p = std.text.ascii_lower_str(path)
+    let value = told_by_file(context, p)
+    if value is .Unknown && !p.starts_with("matrix.") {
+        if actions_view.request.find(context.request.known, context.key(p)) is .Some(s) { return filled(context, p, s) }
+    }
+    value
+}
+
+priv fn told_by_file(context: Scope, p: str) -> Value {
+    if p.starts_with("github.") { return github(context.request, p[7..]) }
+    if p.starts_with("inputs.") { return input(context, p[7..]) }
+    if p.starts_with("needs.") { return finished(context.needs, p[6..], .Unknown) }
+    if p.starts_with("matrix.") { return cell(context, p[7..]) }
+    // A step that is missing or comes later has no result yet, which reads as empty.
+    if p.starts_with("steps.") { return finished(context.steps, p[6..], .Null) }
+    // An undeclared name may still have been set by an action or an earlier step.
+    if p.starts_with("env.") { return given(context.env, p[4..]) ?? .Unknown }
+    if p == "runner.os" { return told(context.runner_os) }
+    if p == "job.status" {
+        if context.failure == .Yes { return .Str("failure") }
+        if context.success == .Yes { return .Str("success") }
+    }
+    .Unknown
+}

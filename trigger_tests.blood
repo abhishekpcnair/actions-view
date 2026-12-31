@@ -1,0 +1,154 @@
+namespace actions_view.trigger
+
+/// `y` runs, `n` does not, `?` unknown, `!` invalid workflow.
+priv fn ask(yml: str, r: actions_view.request.Request) -> str {
+    let d = yaml.parse(yml) catch { yaml.Error { .. } => { return "yaml" } }
+    let .Some(root) = d.root_id() else { return "root" }
+    let .Some(on) = actions_view.node.child(d, root, "on") else { return "no on" }
+    let v = decide(d, on, r)
+    if v.invalid { return "!" }
+    match v.state { .Yes => "y", .No => "n", .Maybe => "?" }
+}
+
+priv fn branch(name: str) -> actions_view.request.Request { actions_view.request.Request { workflow: "", ref_name: name.clone() } }
+
+priv fn tag(name: str) -> actions_view.request.Request { actions_view.request.Request { workflow: "", ref_kind: "tag", ref_name: name.clone() } }
+
+priv fn pr(base: str, action: str) -> actions_view.request.Request {
+    actions_view.request.Request { workflow: "", event: "pull_request", base: base.clone(), action: action.clone() }
+}
+
+priv fn files(move r: actions_view.request.Request, list: str) -> actions_view.request.Request {
+    r.files = list.split(" ")
+    r
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#on
+test "event names as text, list and map" {
+    assert ask("on: push", branch("x")) == "y"
+    assert ask("on: [push, fork]", branch("x")) == "y"
+    assert ask("on:\n  push:\n  page_build:", branch("x")) == "y"
+    assert ask("on: [push]", pr("main", "opened")) == "n"
+    assert ask("'on': push", tag("v1")) == "y"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore
+test "push branches and tags" {
+    let y = "on:\n  push:\n    branches: [main, 'mona/octocat', 'releases/**']\n    tags: [v2, v1.*]"
+    assert ask(y, branch("main")) == "y"
+    assert ask(y, branch("releases/10")) == "y"
+    assert ask(y, branch("dev")) == "n"
+    assert ask(y, tag("v2")) == "y"
+    assert ask(y, tag("v1.9.1")) == "y"
+    assert ask(y, tag("v3")) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushbranchestagsbranches-ignoretags-ignore
+test "a filter for one kind of ref shuts out the other kind" {
+    assert ask("on:\n  push:\n    branches: [main]", tag("main")) == "n"
+    assert ask("on:\n  push:\n    tags: ['v*']", branch("v1")) == "n"
+    assert ask("on:\n  push:\n    branches-ignore: [main]", tag("v1")) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-excluding-branches-and-tags
+test "ignore lists" {
+    let y = "on:\n  push:\n    branches-ignore: ['mona/octocat', 'releases/**-alpha']\n    tags-ignore: [v2, v1.*]"
+    assert ask(y, branch("main")) == "y"
+    assert ask(y, branch("mona/octocat")) == "n"
+    assert ask(y, branch("releases/beta/3-alpha")) == "n"
+    assert ask(y, tag("v1.9")) == "n"
+    assert ask(y, tag("v3")) == "y"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-including-and-excluding-branches-and-tags
+test "negative patterns and forbidden pairs" {
+    let y = "on:\n  push:\n    branches: ['releases/**', '!releases/**-alpha']"
+    assert ask(y, branch("releases/10")) == "y"
+    assert ask(y, branch("releases/beta/mona")) == "y"
+    assert ask(y, branch("releases/10-alpha")) == "n"
+    assert ask("on:\n  push:\n    branches: [a]\n    branches-ignore: [b]", branch("a")) == "!"
+    assert ask("on:\n  push:\n    tags: [a]\n    tags-ignore: [b]", tag("a")) == "!"
+    assert ask("on:\n  push:\n    branches: ['!a']", branch("b")) == "!"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore
+test "path filters" {
+    let js = "on:\n  push:\n    paths: ['**.js']"
+    assert ask(js, files(branch("x"), "README.md src/a.js")) == "y"
+    assert ask(js, files(branch("x"), "README.md")) == "n"
+    let docs = "on:\n  push:\n    paths-ignore: ['docs/**']"
+    assert ask(docs, files(branch("x"), "docs/a.md docs/b/c.md")) == "n"
+    assert ask(docs, files(branch("x"), "docs/a.md src/a.js")) == "y"
+    let sub = "on:\n  push:\n    paths: ['sub-project/**', '!sub-project/docs/**']"
+    assert ask(sub, files(branch("x"), "sub-project/src/index.js")) == "y"
+    assert ask(sub, files(branch("x"), "sub-project/docs/readme.md")) == "n"
+    assert ask("on:\n  push:\n    paths: [a]\n    paths-ignore: [b]", files(branch("x"), "a")) == "!"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore
+test "path filters are not checked for tags" {
+    assert ask("on:\n  push:\n    paths: ['**.js']", files(tag("v1"), "README.md")) == "y"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#git-diff-comparisons
+test "no changed files is a no, an untold list is unknown" {
+    let y = "on:\n  push:\n    paths: ['**.js']"
+    assert ask(y, branch("x")) == "?"
+    let r = branch("x")
+    r.no_files = true
+    assert ask(y, r) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore
+test "branch and path filters must both pass" {
+    let y = "on:\n  push:\n    branches: ['releases/**']\n    paths: ['**.js']"
+    assert ask(y, files(branch("releases/1"), "a.js")) == "y"
+    assert ask(y, files(branch("main"), "a.js")) == "n"
+    assert ask(y, files(branch("releases/1"), "a.md")) == "n"
+    assert ask(y, branch("main")) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
+test "pull request types" {
+    assert ask("on: pull_request", pr("main", "opened")) == "y"
+    assert ask("on: pull_request", pr("main", "synchronize")) == "y"
+    assert ask("on: pull_request", pr("main", "reopened")) == "y"
+    assert ask("on: pull_request", pr("main", "labeled")) == "n"
+    assert ask("on:\n  pull_request:\n    types: [closed]", pr("main", "closed")) == "y"
+    assert ask("on:\n  pull_request:\n    types: [closed]", pr("main", "opened")) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpull_requestpull_request_targetbranchesbranches-ignore
+test "pull request branches match the target branch" {
+    let y = "on:\n  pull_request:\n    branches: [main, 'releases/**']"
+    assert ask(y, pr("main", "opened")) == "y"
+    assert ask(y, pr("releases/10", "opened")) == "y"
+    assert ask(y, pr("feature", "opened")) == "n"
+}
+
+// https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs
+test "skip instructions in the commit message" {
+    let r = branch("main")
+    r.message = "docs [skip ci]"
+    assert ask("on: push", r) == "n"
+    let m = actions_view.request.Request { workflow: "", event: "workflow_dispatch", message: "docs [skip ci]" }
+    assert ask("on: workflow_dispatch", m) == "y"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onworkflow_dispatchinputsinput_idrequired
+test "manual runs" {
+    let m = actions_view.request.Request { workflow: "", event: "workflow_dispatch" }
+    assert ask("on: [push, workflow_dispatch]", m) == "y"
+    let y = "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        required: true"
+    assert ask(y, m) == "?"
+    m.inputs = [actions_view.request.Pair { key: "env", value: "qa" }]
+    assert ask(y, m) == "y"
+    assert ask("on: push", m) == "n"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+test "aliases are followed" {
+    let y = "on:\n  push:\n    branches: &b [main]\n  pull_request:\n    branches: *b"
+    assert ask(y, pr("main", "opened")) == "y"
+    assert ask(y, pr("dev", "opened")) == "n"
+}

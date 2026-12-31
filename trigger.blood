@@ -1,0 +1,338 @@
+/// Decides whether the chosen event starts the workflow at all.
+namespace actions_view.trigger
+
+const SYNTAX: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax"
+const EVENTS: str = "https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows"
+const SKIP: str = "https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs"
+
+pub struct Verdict { state: actions_view.glob.Answer, reason: str, doc: str, invalid: bool = false }
+
+priv fn say(state: actions_view.glob.Answer, reason: str, doc: str) -> Verdict {
+    Verdict { state, reason: reason.clone(), doc: doc.clone() }
+}
+
+priv fn broken(reason: str, doc: str) -> Verdict {
+    Verdict { state: .No, reason: reason.clone(), doc: doc.clone(), invalid: true }
+}
+
+/// Names of every event the workflow listens to.
+pub fn declared(document: yaml.Doc, on: yaml.NodeId) -> Vec<str> {
+    if actions_view.node.is_map(document, on) {
+        let out: Vec<str> = []
+        for e in actions_view.node.entries(document, on) { out.push(e.key.clone()) }
+        return out
+    }
+    actions_view.node.strings(document, on) ?? []
+}
+
+/// The inputs of `workflow_dispatch` or `workflow_call`.
+pub fn inputs(document: yaml.Doc, on: yaml.NodeId, event: str) -> Vec<actions_view.context.Input> {
+    let out: Vec<actions_view.context.Input> = []
+    let .Some(w) = actions_view.node.child(document, on, event) else { return out }
+    let .Some(list) = actions_view.node.child(document, w, "inputs") else { return out }
+    for e in actions_view.node.entries(document, list) {
+        let def = actions_view.context.Input { name: e.key.clone(), kind: "string" }
+        if actions_view.node.child(document, e.node, "type") is .Some(t) { def.kind = actions_view.node.text(document, t) }
+        if actions_view.node.child(document, e.node, "default") is .Some(t) {
+            if !document.is_null(t) { def.default = actions_view.node.text(document, t) }
+        }
+        if actions_view.node.child(document, e.node, "required") is .Some(t) { def.required = document.as_bool(t) ?? false }
+        if actions_view.node.child(document, e.node, "description") is .Some(t) { def.about = actions_view.node.text(document, t) }
+        if actions_view.node.child(document, e.node, "options") is .Some(t) { def.options = actions_view.node.strings(document, t) ?? [] }
+        out.push(move def)
+    }
+    out
+}
+
+/// The `cron` lines under `schedule`. `.None` when one of them could not be read.
+pub fn crons(document: yaml.Doc, on: yaml.NodeId) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let .Some(node) = actions_view.node.child(document, on, "schedule") else { return .Some(out) }
+    if !actions_view.node.is_seq(document, node) { return .None }
+    for raw in actions_view.node.children(document, node) {
+        let .Some(x) = actions_view.node.child(document, actions_view.node.real(document, raw), "cron") else { return .None }
+        out.push(actions_view.node.text(document, x))
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// The workflow names a `workflow_run` trigger waits for, as patterns.
+pub fn watched(document: yaml.Doc, on: yaml.NodeId) -> Vec<str> {
+    let .Some(node) = actions_view.node.child(document, on, "workflow_run") else { return [] }
+    let .Some(list) = actions_view.node.child(document, node, "workflows") else { return [] }
+    actions_view.node.strings(document, list) ?? []
+}
+
+/// One filter key. `Absent` is not the same as an empty or unreadable list.
+enum Filter { Absent, Bad, List { items: Vec<str> } }
+
+priv fn filter(document: yaml.Doc, node: yaml.NodeId, key: str) -> Filter {
+    let .Some(x) = actions_view.node.child(document, node, key) else { return .Absent }
+    let .Some(items) = actions_view.node.strings(document, x) else { return .Bad }
+    if items.len() == 0 { return .Bad }
+    .List(move items)
+}
+
+/// Combines `key` and `key-ignore` for one name. `.None` when neither is set.
+priv fn by_name(document: yaml.Doc, node: yaml.NodeId, key: str, name: str, what: str) -> Option<Verdict> {
+    let doc = "$SYNTAX#filter-pattern-cheat-sheet"
+    let yes = filter(document, node, key)
+    let no = filter(document, node, "$key-ignore")
+    if yes is .Absent && no is .Absent { return .None }
+    if !(yes is .Absent) && !(no is .Absent) {
+        return .Some(broken("`$key` and `$key-ignore` cannot be used together for one event.", doc))
+    }
+    if yes is .Bad || no is .Bad {
+        return .Some(say(.Maybe, "The `$key` filter is empty or not a plain list, so its effect is unknown.", doc))
+    }
+    if yes is .List(items) {
+        if !actions_view.glob.has_positive(items) {
+            return .Some(broken("`$key` only has `!` patterns. GitHub asks for at least one pattern without `!`.", doc))
+        }
+        let hit = actions_view.glob.check_list(items, name)
+        return .Some(match hit.state {
+            .Yes => say(.Yes, "$what `$name` matches `${hit.by}`.", doc),
+            .Maybe => say(.Maybe, "The pattern `${hit.by}` uses syntax this simulator does not read.", doc),
+            .No => if hit.by.is_empty() {
+                say(.No, "$what `$name` matches nothing in `$key`.", doc)
+            } else {
+                say(.No, "$what `$name` is excluded by `${hit.by}`.", doc)
+            },
+        })
+    }
+    if no is .List(items) {
+        let hit = actions_view.glob.check_list(items, name)
+        return .Some(match hit.state {
+            .Yes => say(.No, "$what `$name` matches `${hit.by}` in `$key-ignore`.", doc),
+            .Maybe => say(.Maybe, "The pattern `${hit.by}` uses syntax this simulator does not read.", doc),
+            .No => say(.Yes, "$what `$name` is not in `$key-ignore`.", doc),
+        })
+    }
+    .None
+}
+
+priv fn by_files(document: yaml.Doc, node: yaml.NodeId, request: actions_view.request.Request) -> Option<Verdict> {
+    let doc = "$SYNTAX#onpushpull_requestpull_request_targetpathspaths-ignore"
+    let yes = filter(document, node, "paths")
+    let no = filter(document, node, "paths-ignore")
+    if yes is .Absent && no is .Absent { return .None }
+    if !(yes is .Absent) && !(no is .Absent) {
+        return .Some(broken("`paths` and `paths-ignore` cannot be used together for one event.", doc))
+    }
+    if yes is .Bad || no is .Bad { return .Some(say(.Maybe, "The path filter is empty or not a plain list, so its effect is unknown.", doc)) }
+    if yes is .List(items) {
+        if !actions_view.glob.has_positive(items) {
+            return .Some(broken("`paths` only has `!` patterns. GitHub asks for at least one pattern without `!`.", doc))
+        }
+    }
+    if request.no_files { return .Some(say(.No, "No files changed, and a path filter needs at least one.", doc)) }
+    if request.files.len() == 0 { return .Some(say(.Maybe, "This event filters on changed files. List some to get an answer.", doc)) }
+    let unsure = ""
+    if yes is .List(items) {
+        for f in request.files {
+            let hit = actions_view.glob.check_list(items, f)
+            match hit.state {
+                .Yes => { return .Some(say(.Yes, "`$f` matches `${hit.by}`.", doc)) }
+                .Maybe => { unsure = hit.by.clone() }
+                .No => {}
+            }
+        }
+        if unsure.is_empty() { return .Some(say(.No, "No changed file matches `paths`.", doc)) }
+    }
+    if no is .List(items) {
+        for f in request.files {
+            let hit = actions_view.glob.check_list(items, f)
+            match hit.state {
+                .No => { return .Some(say(.Yes, "`$f` is outside `paths-ignore`.", doc)) }
+                .Maybe => { unsure = hit.by.clone() }
+                .Yes => {}
+            }
+        }
+        if unsure.is_empty() { return .Some(say(.No, "Every changed file is covered by `paths-ignore`.", doc)) }
+    }
+    .Some(say(.Maybe, "The pattern `$unsure` uses syntax this simulator does not read.", doc))
+}
+
+/// https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs
+priv fn skipped_by_message(message: str) -> Option<Verdict> {
+    let marks: Vec<str> = ["[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"]
+    for m in marks {
+        if message.contains(m) { return .Some(say(.No, "The commit message contains `$m`.", SKIP)) }
+    }
+    let t = message.trim()
+    if t.ends_with("skip-checks:true") || t.ends_with("skip-checks: true") {
+        return .Some(say(.Maybe, "The message ends with a `skip-checks` trailer. It only counts after two empty lines, which this simulator does not check.", SKIP))
+    }
+    .None
+}
+
+/// Keeps the first blocker, else the first doubt, else joins the good news.
+priv fn combine(parts: Vec<Verdict>, fallback: str, doc: str) -> Verdict {
+    for p in parts { if p.invalid { return p.clone() } }
+    for p in parts { if p.state == .No { return p.clone() } }
+    for p in parts { if p.state == .Maybe { return p.clone() } }
+    if parts.len() == 0 { return say(.Yes, fallback, doc) }
+    let reasons: Vec<str> = []
+    for p in parts { reasons.push(p.reason.clone()) }
+    say(.Yes, std.text.join(reasons, " "), parts[0].doc)
+}
+
+pub fn decide(document: yaml.Doc, on: yaml.NodeId, request: actions_view.request.Request) -> Verdict {
+    let names = declared(document, on)
+    if names.len() == 0 { return say(.Maybe, "The `on` section could not be read.", "$SYNTAX#on") }
+    if actions_view.node.has_merge(document, on) {
+        return say(.Maybe, "The `on` section uses a YAML merge key (`<<`), which this simulator does not read.", "$SYNTAX#on")
+    }
+    if !names.contains(request.event) {
+        return say(.No, "This workflow does not listen to `${request.event}`. It listens to ${std.text.join(names, ", ")}.", "$SYNTAX#on")
+    }
+    let .Some(event) = actions_view.event.find(request.event) else {
+        return say(.Maybe, "`${request.event}` is not an event this simulator knows.", EVENTS)
+    }
+    if request.event == "schedule" { return scheduled(document, on, request) }
+    let node = on
+    if actions_view.node.child(document, on, request.event) is .Some(x) { node = x }
+    if actions_view.node.is_map(document, on) {
+        let empty = actions_view.node.is_scalar(document, node) && document.is_null(node)
+        if !empty && (!actions_view.node.is_map(document, node) || actions_view.node.has_merge(document, node)) {
+            return say(.Maybe, "The settings under `${request.event}` could not be read, so its filters are unknown.", "$SYNTAX#on")
+        }
+    }
+    let configured = actions_view.node.is_map(document, on) && actions_view.node.is_map(document, node)
+    let doc = "$EVENTS#${request.event}"
+    let parts: Vec<Verdict> = []
+    if configured { extra_keys(document, node, request.event, event, mut parts) }
+    match request.event {
+        "workflow_dispatch" => {
+            parts.push(manual(document, on, request))
+            return combine(parts, "", doc)
+        }
+        "push" => {
+            if skipped_by_message(request.message) is .Some(v) { parts.push(move v) }
+            if configured { push_filters(document, node, request, mut parts) }
+            let what = if request.ref_kind == "tag" { "tag" } else { "branch" }
+            return combine(parts, "Runs on every push, so $what `${request.ref_name}` counts.", doc)
+        }
+        "pull_request" => { if skipped_by_message(request.message) is .Some(v) { parts.push(move v) } }
+        "release" => {
+            if request.draft && (request.action == "created" || request.action == "edited" || request.action == "deleted") {
+                parts.push(say(.No, "A draft release does not start workflows when it is ${request.action}.", doc))
+            }
+        }
+        "workflow_run" => { parts.push(followed(document, node, request)) }
+        _ => {}
+    }
+    if event.types.len() > 0 || request.event == "repository_dispatch" { parts.push(activity(document, node, request, event, configured)) }
+    if configured {
+        if event.filters.contains("branches") {
+            let what = if request.event == "workflow_run" { "Branch" } else { "Target branch" }
+            let name = if request.event == "workflow_run" { request.head.clone() } else { request.base.clone() }
+            if by_name(document, node, "branches", name, what) is .Some(v) { parts.push(move v) }
+        }
+        if event.filters.contains("paths") { if by_files(document, node, request) is .Some(v) { parts.push(move v) } }
+    }
+    if parts.len() == 0 { parts.push(say(.Yes, "Starts on every `${request.event}` event.", doc)) }
+    if event.points == .Default { parts.push(say(.Yes, "The file must be on the default branch.", doc)) }
+    combine(parts, "", doc)
+}
+
+/// A key this event does not document. GitHub may ignore it or refuse the file.
+priv fn extra_keys(document: yaml.Doc, node: yaml.NodeId, name: str, event: actions_view.event.Event, mut parts: Vec<Verdict>) {
+    for e in actions_view.node.entries(document, node) {
+        let typed = e.key == "types" && (event.types.len() > 0 || name == "repository_dispatch")
+        if typed || event.filters.contains(e.key) { continue }
+        parts.push(say(.Maybe, "`${e.key}` is not a filter this simulator knows for `$name`.", "$SYNTAX#on"))
+    }
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule
+priv fn scheduled(document: yaml.Doc, on: yaml.NodeId, request: actions_view.request.Request) -> Verdict {
+    let doc = "$EVENTS#schedule"
+    let .Some(list) = crons(document, on) else { return say(.Maybe, "The `schedule` could not be read.", doc) }
+    if list.len() == 0 { return say(.Maybe, "`schedule` has no `cron` line.", doc) }
+    if request.cron.is_empty() { return say(.Yes, "Starts on its schedule, from the default branch.", doc) }
+    if !list.contains(request.cron) { return say(.No, "No `cron` line says `${request.cron}`.", doc) }
+    say(.Yes, "Starts at `${request.cron}`, from the default branch.", doc)
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run
+priv fn followed(document: yaml.Doc, node: yaml.NodeId, request: actions_view.request.Request) -> Verdict {
+    let doc = "$EVENTS#workflow_run"
+    let .List(items) = filter(document, node, "workflows") else { return say(.Maybe, "`workflows` is missing or not a plain list, so which workflows it follows is unknown.", doc) }
+    if request.run_name.is_empty() { return say(.Maybe, "Say which workflow ran.", doc) }
+    let hit = actions_view.glob.check_list(items, request.run_name)
+    match hit.state {
+        .Yes => say(.Yes, "Workflow `${request.run_name}` matches `${hit.by}`.", doc),
+        .No => say(.No, "Workflow `${request.run_name}` is not in `workflows`.", doc),
+        .Maybe => say(.Maybe, "The pattern `${hit.by}` uses syntax this simulator does not read.", doc),
+    }
+}
+
+priv fn push_filters(document: yaml.Doc, node: yaml.NodeId, request: actions_view.request.Request, mut parts: Vec<Verdict>) {
+    let doc = "$SYNTAX#onpushbranchestagsbranches-ignoretags-ignore"
+    let tag = request.ref_kind == "tag"
+    let branches = by_name(document, node, "branches", request.ref_name, "Branch")
+    let tags = by_name(document, node, "tags", request.ref_name, "Tag")
+    let has_branches = branches is .Some(_)
+    let has_tags = tags is .Some(_)
+    let mine = if tag { tags.clone() } else { branches.clone() }
+    let other = if tag { move branches } else { move tags }
+    if other is .Some(v) {
+        if v.invalid { parts.push(v.clone()) }
+    }
+    if mine is .Some(v) { parts.push(v.clone()) }
+    if tag && has_branches && !has_tags {
+        parts.push(say(.No, "Only `branches` is set for `push`, so pushed tags do not start it.", doc))
+    }
+    if !tag && has_tags && !has_branches {
+        parts.push(say(.No, "Only `tags` is set for `push`, so pushed branches do not start it.", doc))
+    }
+    if by_files(document, node, request) is .Some(v) {
+        if v.invalid || !tag {
+            parts.push(move v)
+        } else {
+            parts.push(say(.Yes, "Path filters are not checked for pushed tags.", "$SYNTAX#onpushpull_requestpull_request_targetpathspaths-ignore"))
+        }
+    }
+}
+
+/// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onevent_nametypes
+priv fn activity(document: yaml.Doc, node: yaml.NodeId, request: actions_view.request.Request, event: actions_view.event.Event, configured: bool) -> Verdict {
+    let doc = "$EVENTS#${request.event}"
+    let action = request.action.clone()
+    // A custom event may have any type; the others only have the documented ones.
+    if event.types.len() > 0 && !event.types.contains(action) {
+        return say(.Maybe, if action.is_empty() { "Say what happened to get an answer." } else { "`$action` is not a documented type of `${request.event}`." }, doc)
+    }
+    let pull = request.is_pr()
+    if configured {
+        match filter(document, node, "types") {
+            .Absent => {}
+            .Bad => { return say(.Maybe, "The `types` list is empty or not a plain list, so its effect is unknown.", doc) }
+            .List(items) => {
+                if items.contains(action) { return say(.Yes, "`$action` is in `types`.", doc) }
+                let list = std.text.join(items, ", ")
+                return say(.No, if pull { "The pull request was `$action`, but `types` only has $list." } else { "The type is `$action`, but `types` only has $list." }, doc)
+            }
+        }
+    }
+    if event.usual.len() == 0 { return say(.Yes, "Without `types`, every custom event starts it.", doc) }
+    if event.usual.contains(action) {
+        return say(.Yes, if pull { "`$action` is one of the default pull request types." } else { "Without `types`, every type starts it, so `$action` counts." }, doc)
+    }
+    say(.No, "The pull request was `$action`. Without `types`, only ${std.text.join(event.usual, ", ")} start it.", doc)
+}
+
+priv fn manual(document: yaml.Doc, on: yaml.NodeId, request: actions_view.request.Request) -> Verdict {
+    let doc = "$EVENTS#workflow_dispatch"
+    for i in inputs(document, on, "workflow_dispatch") {
+        let given = actions_view.request.find(request.inputs, i.name) ?? i.default.clone()
+        if i.kind == "choice" && !given.is_empty() && !i.options.contains(given) {
+            return say(.Maybe, "Input `${i.name}` is set to `$given`, which is not one of its options.", doc)
+        }
+        if i.required && i.kind != "boolean" && given.is_empty() {
+            return say(.Maybe, "Input `${i.name}` is required and still blank.", doc)
+        }
+    }
+    say(.Yes, "Started by hand. The file must also be on the default branch.", doc)
+}

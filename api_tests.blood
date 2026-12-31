@@ -1,0 +1,30 @@
+namespace actions_view
+
+priv fn call(json: str) -> str { answer(json).to_str() ?? "bad utf-8" }
+
+test "the answer is valid JSON with every job" {
+    let s = call("{\"workflow\":\"name: CI\\non: push\\njobs:\\n  a:\\n    name: \\\"Say \\\\\\\"hi\\\\\\\"\\\"\\n  b: { needs: a }\\n\"}")
+    let v = std.json.Value.parse(s)?
+    assert v.get("name")?.as_str() == .Some("CI")
+    assert v.get("starts")?.as_str() == .Some("yes")
+    let jobs = v.get("jobs")?
+    assert jobs.len() == 2
+    assert jobs.at(0)?.get("title")?.as_str() == .Some("Say \"hi\"")
+    assert jobs.at(1)?.get("depth")?.as_u64() == .Some(1)
+}
+
+test "broken input is answered, not a crash" {
+    assert call("").contains("Paste a workflow")
+    assert call("{\"workflow\":\"a: [\"}").contains("could not be read as YAML")
+    assert call("{\"workflow\":\"- a\"}").contains("does not look like a workflow")
+    assert call("{\"workflow\":\"on: push\\njobs: 3\"}").contains("no `jobs`")
+}
+
+test "a short buffer reports the size it needs" {
+    let small: Vec<u8> = Vec.filled(4, 0)
+    let n = simulate("{}", mut small)
+    assert n > 4 && small[0] == 0
+    let big: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    assert simulate("{}", mut big) == n
+    assert big[0] == '{'
+}

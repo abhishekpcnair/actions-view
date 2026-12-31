@@ -1,0 +1,116 @@
+namespace actions_view.plan
+
+const HEAD: str = "on: { workflow_call: { inputs: { env: { type: string, required: true }, dry: { type: boolean }, n: { type: number, default: 3 } } } }\njobs:\n"
+
+priv fn calls(jobs: str, files: Vec<actions_view.request.Pair>, failed: str) -> Plan {
+    let r = actions_view.request.Request { workflow: "on: push\njobs:\n$jobs", called: files.clone() }
+    if !failed.is_empty() { r.failed = failed.split(" ") }
+    make(r)
+}
+
+/// `path:state` for every job.
+priv fn show(p: Plan) -> str {
+    if !p.error.is_empty() { return "invalid" }
+    let out: Vec<str> = []
+    for j in p.jobs { out.push("${j.path}:${j.state}") }
+    std.text.join(out, " ")
+}
+
+priv fn file(name: str, text: str) -> actions_view.request.Pair { actions_view.request.Pair { key: name.clone(), value: text.clone() } }
+
+const CALL: str = "  c: { uses: ./.github/workflows/x.yml, with: { env: prod } }\n  after: { needs: c }\n"
+const X: str = "./.github/workflows/x.yml"
+
+// https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow
+test "inputs reach the jobs inside, with their defaults" {
+    let inner = "$HEAD  a: { if: inputs.env == 'prod' }\n  b: { if: inputs.dry }\n  d: { if: inputs.n == 3 }\n  e: { if: github.event_name == 'push' }\n"
+    let p = calls(CALL, [file(X, inner)], "")
+    assert show(p) == "c:run c/a:run c/b:skipped c/d:run c/e:run after:run"
+    assert p.jobs[1].parent == "c" && p.jobs[0].opened
+}
+
+test "without the file the inside stays closed" {
+    let p = calls(CALL, [], "")
+    assert show(p) == "c:run after:run"
+    assert p.jobs[0].file == X && !p.jobs[0].opened
+    assert show(calls(CALL, [], "c")) == "c:failed after:skipped"
+}
+
+test "a failure inside fails the caller" {
+    let inner = "$HEAD  a: { steps: [ { run: x } ] }\n  b: { needs: a }\n"
+    assert show(calls(CALL, [file(X, inner)], "c/a")) == "c:failed c/a:failed c/b:skipped after:skipped"
+    assert show(calls(CALL, [file(X, inner)], "c/a#0")) == "c:failed c/a:failed c/b:skipped after:skipped"
+    assert show(calls("  a: {}\n$CALL", [file(X, inner)], "a")) == "a:failed c:run c/a:run c/b:run after:run"
+}
+
+test "skipped and unknown callers" {
+    let inner = "$HEAD  a: {}\n  b: { if: false }\n"
+    assert show(calls("  c: { if: false, uses: ./.github/workflows/x.yml, with: { env: a } }\n", [file(X, inner)], "")) == "c:skipped"
+    assert show(calls("  c: { if: vars.X, uses: ./.github/workflows/x.yml, with: { env: a } }\n", [file(X, inner)], "")) == "c:unknown c/a:unknown c/b:skipped"
+    // The docs do not say what a caller reports when nothing inside ran.
+    let none = "$HEAD  b: { if: false }\n"
+    assert show(calls(CALL, [file(X, none)], "")) == "c:run c/b:skipped after:unknown"
+}
+
+test "the docs do not say if checks inside look past the caller" {
+    let inner = "$HEAD  a: {}\n  b: { if: always() }\n"
+    let y = "  z: { if: false }\n  c: { needs: z, if: always(), uses: ./.github/workflows/x.yml, with: { env: a } }\n"
+    assert show(calls(y, [file(X, inner)], "")) == "z:skipped c:run c/a:unknown c/b:run"
+}
+
+// https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#nesting-reusable-workflows
+test "nested files, and what ./ means in them" {
+    let far = "o/r/.github/workflows/y.yml@v1"
+    let y = "on: workflow_call\njobs:\n  k: { uses: ./.github/workflows/z.yml }\n"
+    let z = "on: workflow_call\njobs:\n  deep: {}\n"
+    let p = calls("  c: { uses: $far }\n", [file(far, y), file("o/r/.github/workflows/z.yml@v1", z)], "")
+    assert show(p) == "c:run c/k:run c/k/deep:run"
+    assert calls("  c: { uses: $far }\n", [file(far, y)], "").jobs[1].file == "o/r/.github/workflows/z.yml@v1"
+    assert calls("  c: { uses: $$/.github/workflows/x.yml }\n", [], "").jobs[0].file == X
+}
+
+test "calls GitHub refuses" {
+    let again = "on: workflow_call\njobs:\n  k: { uses: ./.github/workflows/x.yml }\n"
+    let bare = "  c: { uses: ./.github/workflows/x.yml }\n"
+    assert calls(bare, [file(X, again)], "").error.contains("calling itself")
+    assert calls(bare, [file(X, "on: push\njobs: { a: {} }\n")], "").error.contains("workflow_call")
+    assert calls(bare, [file(X, "$HEAD  a: {}\n")], "").error.contains("requires")
+    assert calls("  c: { uses: ./.github/workflows/x.yml, with: { env: a, more: b } }\n", [file(X, "$HEAD  a: {}\n")], "").error.contains("does not declare")
+    let files: Vec<actions_view.request.Pair> = []
+    for i in 1u64..10u64 { files.push(file("./.github/workflows/f$i.yml", "on: workflow_call\njobs:\n  k: { uses: ./.github/workflows/f${i + 1}.yml }\n")) }
+    assert calls("  c: { uses: ./.github/workflows/f1.yml }\n", files, "").error.contains("levels deep")
+    assert calls("  c: { uses: ./.github/workflows/f2.yml }\n", files, "").error == ""
+}
+
+test "files that multiply each other stop at a limit" {
+    let files: Vec<actions_view.request.Pair> = []
+    for i in 1u64..9u64 {
+        let body = "on: workflow_call\njobs:\n"
+        for k in 0u64..9u64 { body.push("  k$k: { uses: ./.github/workflows/f${i + 1}.yml }\n") }
+        files.push(file("./.github/workflows/f$i.yml", body))
+    }
+    let p = calls("  c: { uses: ./.github/workflows/f1.yml }\n", files, "")
+    assert p.error == "" && p.jobs.len() < 6_000
+}
+
+test "values filled in for one call do not leak into another" {
+    let inner = "$HEAD  s: {}\n  a: { needs: s, if: needs.s.outputs.go }\n"
+    let y = "  c: { uses: ./.github/workflows/x.yml, with: { env: a } }\n  d: { uses: ./.github/workflows/x.yml, with: { env: a } }\n"
+    let r = actions_view.request.Request { workflow: "on: push\njobs:\n$y", called: [file(X, inner)] }
+    let p = make(r)
+    assert p.jobs[2].missing[0] == "c/needs.s.outputs.go"
+    r.known = [file("c/needs.s.outputs.go", "true")]
+    assert show(make(r)) == "c:run c/s:run c/a:run d:run d/s:run d/a:unknown"
+}
+
+test "values from a matrix stay open when they differ" {
+    let inner = "$HEAD  a: { if: inputs.env == 'x' }\n"
+    let y = "  c:\n    strategy: { matrix: { e: [LIST] } }\n    uses: ./.github/workflows/x.yml\n    with: { env: \"$${{ matrix.e }}\" }\n"
+    assert show(calls(y.replace("LIST", "x, y"), [file(X, inner)], "")) == "c:run c/a:unknown"
+    assert show(calls(y.replace("LIST", "x"), [file(X, inner)], "")) == "c:run c/a:run"
+}
+
+test "a value of another type is not guessed" {
+    let inner = "$HEAD  a: { if: inputs.dry }\n"
+    assert show(calls("  c: { uses: ./.github/workflows/x.yml, with: { env: a, dry: 'true' } }\n", [file(X, inner)], "")) == "c:run c/a:unknown"
+}

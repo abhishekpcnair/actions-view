@@ -1,0 +1,145 @@
+namespace actions_view.event
+
+/// `yes`, `no` or `maybe` for the workflow, then one letter for its only job.
+priv fn ask(on: str, condition: str, request: actions_view.request.Request) -> str {
+    let r = request.clone()
+    r.workflow = "on: $on\njobs:\n  a:\n    if: ${if condition.is_empty() { "true" } else { condition.clone() }}\n"
+    let p = actions_view.plan.make(r)
+    if !p.error.is_empty() { return "invalid" }
+    let start = match p.verdict.state { .Yes => "yes", .No => "no", .Maybe => "maybe" }
+    "$start ${p.jobs[0].state}"
+}
+
+priv fn of(event: str, action: str) -> actions_view.request.Request {
+    actions_view.request.Request { workflow: "", event: event.clone(), action: action.clone() }
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release
+test "release" {
+    let r = of("release", "published")
+    assert ask("release", "github.ref == 'refs/tags/v1.0.0' && github.event.release.tag_name == 'v1.0.0'", r) == "yes run"
+    assert ask("{ release: { types: [created] } }", "", r) == "no idle"
+    assert ask("release", "github.event.release.body == ''", r) == "yes unknown"
+    let draft = of("release", "created")
+    draft.draft = true
+    assert ask("release", "", draft) == "no idle"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule
+test "schedule" {
+    let on = "{ schedule: [ { cron: '0 5 * * *' }, { cron: '0 6 * * 1' } ] }"
+    let r = of("schedule", "")
+    r.ref_name = "other"
+    r.message = "[skip ci]"
+    assert ask(on, "github.ref_name == 'main'", r) == "yes run"
+    assert ask(on, "github.event.schedule == '0 6 * * 1'", r) == "yes unknown"
+    r.cron = "0 5 * * *"
+    assert ask(on, "github.event.schedule == '0 6 * * 1'", r) == "yes skipped"
+    assert ask("{ schedule: '0 5 * * *' }", "", r) == "maybe run"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run
+test "workflow_run" {
+    let on = "{ workflow_run: { workflows: [Build, 'Test *'], types: [completed], branches: [canary] } }"
+    let r = of("workflow_run", "completed")
+    r.head = "canary"
+    assert ask(on, "", r) == "maybe run"
+    r.run_name = "Test all"
+    assert ask(on, "github.event.workflow_run.conclusion == 'success'", r) == "yes run"
+    r.conclusion = "failure"
+    assert ask(on, "github.event.workflow_run.conclusion == 'success'", r) == "yes skipped"
+    assert ask(on, "github.ref_name == 'main'", r) == "yes run"
+    r.head = "dev"
+    assert ask(on, "", r) == "no idle"
+    r.run_name = "Lint"
+    assert ask("{ workflow_run: { workflows: [Build] } }", "", r) == "no idle"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target
+test "pull_request_target" {
+    let r = of("pull_request_target", "labeled")
+    assert ask("pull_request_target", "", r) == "no idle"
+    r.action = "opened"
+    r.message = "[skip ci]"
+    assert ask("pull_request_target", "github.base_ref == 'main' && github.head_ref == 'feature'", r) == "yes run"
+    assert ask("pull_request_target", "github.ref == 'refs/heads/main'", r) == "yes run"
+    // The docs give two answers for the ref when the target is not the default branch.
+    r.base = "dev"
+    assert ask("pull_request_target", "github.ref == 'refs/heads/dev'", r) == "yes unknown"
+    assert ask("{ pull_request_target: { branches: [main] } }", "", r) == "no idle"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment
+test "comments on issues and pull requests" {
+    let r = of("issue_comment", "created")
+    r.comment = "/deploy now"
+    let on = "{ issue_comment: { types: [created] } }"
+    assert ask(on, "startsWith(github.event.comment.body, '/deploy')", r) == "yes run"
+    assert ask(on, "github.event.issue.pull_request", r) == "yes skipped"
+    r.on_pull = true
+    assert ask(on, "github.event.issue.pull_request", r) == "yes run"
+    assert ask(on, "github.event.issue.pull_request != null", r) == "yes run"
+    r.action = "deleted"
+    assert ask(on, "", r) == "no idle"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issues
+test "issues" {
+    let r = of("issues", "labeled")
+    r.labels = ["bug"]
+    assert ask("issues", "contains(github.event.issue.labels.*.name, 'bug')", r) == "yes run"
+    assert ask("{ issues: { types: opened } }", "", r) == "no idle"
+    assert ask("issues", "github.event.pull_request", r) == "yes skipped"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review
+test "reviews" {
+    let r = of("pull_request_review", "submitted")
+    assert ask("pull_request_review", "github.ref == 'refs/pull/1/merge'", r) == "yes run"
+    assert ask("pull_request_review", "github.event.review.state == 'approved'", r) == "yes unknown"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#repository_dispatch
+test "custom events" {
+    let r = of("repository_dispatch", "ship")
+    assert ask("{ repository_dispatch: { types: [ship] } }", "github.event.action == 'ship'", r) == "yes run"
+    assert ask("{ repository_dispatch: { types: [other] } }", "", r) == "no idle"
+    assert ask("repository_dispatch", "github.event.client_payload.x", r) == "yes unknown"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group
+test "merge queues and new refs" {
+    let r = of("merge_group", "checks_requested")
+    assert ask("{ merge_group: { branches: [main] } }", "", r) == "yes run"
+    assert ask("{ merge_group: { branches: [dev] } }", "", r) == "no idle"
+    assert ask("merge_group", "github.ref == 'refs/heads/main'", r) == "yes unknown"
+    let made = of("create", "")
+    made.ref_kind = "tag"
+    made.ref_name = "v2"
+    assert ask("create", "github.ref == 'refs/tags/v2' && github.event.ref_type == 'tag'", made) == "yes run"
+    assert ask("delete", "github.ref == 'refs/heads/main'", of("delete", "")) == "yes run"
+}
+
+test "filters an event does not have leave it unknown" {
+    assert ask("{ release: { branches: [main] } }", "", of("release", "published")) == "maybe run"
+    assert ask("{ fork: { types: [x] } }", "", of("fork", "")) == "maybe run"
+    assert ask("[made_up]", "", of("made_up", "")) == "maybe run"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release
+test "the type of a release event decides its flags" {
+    let r = of("release", "prereleased")
+    r.draft = true
+    assert ask("release", "github.event.release.prerelease && !github.event.release.draft", r) == "yes run"
+    r.action = "released"
+    r.prerelease = true
+    assert ask("release", "github.event.release.prerelease", r) == "yes skipped"
+    r.action = "published"
+    assert ask("release", "github.event.release.prerelease && !github.event.release.draft", r) == "yes run"
+}
+
+// https://docs.github.com/en/webhooks/webhook-events-and-payloads#deployment_status
+test "a deployment may carry the run that made it" {
+    assert ask("deployment_status", "github.event.workflow_run", of("deployment_status", "")) == "yes unknown"
+    assert ask("push", "github.event.workflow_run", of("push", "")) == "yes skipped"
+}

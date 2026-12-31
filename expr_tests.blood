@@ -1,0 +1,158 @@
+namespace actions_view.expr
+
+priv fn sample() -> actions_view.context.Scope {
+    actions_view.context.Scope {
+        request: actions_view.request.Request { workflow: "", ref_name: "main", repository: "octo-org/octo-repo" }
+        inputs: []
+        needs: [actions_view.context.Need { id: "build", result: "success" }, actions_view.context.Need { id: "lint", result: "skipped" }]
+    }
+}
+
+/// `t` true, `f` false, `?` unknown, `!` refused.
+priv fn ask(c: actions_view.context.Scope, src: str) -> str {
+    let r = Reader { src: src.clone() }
+    let e = evaluate(mut r, c) catch { Bad { .. } => { return "!" } }
+    match e.truth { .Yes => "t", .No => "f", .Maybe => "?" }
+}
+
+priv fn say(src: str) -> str { ask(sample(), src) }
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#literals
+test "falsy and truthy literals" {
+    assert say("false") == "f"
+    assert say("0") == "f"
+    assert say("-0") == "f"
+    assert say("''") == "f"
+    assert say("null") == "f"
+    assert say("true") == "t"
+    assert say("'false'") == "t"
+    assert say("0xff == 255") == "t"
+    assert say("0o17 == 15") == "t"
+    assert say("-2.99e-2 < 0") == "t"
+    assert say("'It''s open source!' == 'it''s OPEN source!'") == "t"
+    assert say("\"main\" == 'main'") == "!"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators
+test "comparisons are loose and ignore case" {
+    assert say("'Main' == 'main'") == "t"
+    assert say("true == 1") == "t"
+    assert say("null == 0") == "t"
+    assert say("'' == 0") == "t"
+    assert say("'12' == 12") == "t"
+    assert say("'abc' == 0") == "f"
+    assert say("'abc' > 0") == "f"
+    assert say("'abc' <= 0") == "f"
+    assert say("2 >= 2 && 3 > 2 && 1 < 2 && 1 <= 1") == "t"
+    assert say("!true || (false && true)") == "f"
+    assert say("true || false && false") == "t"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#functions
+test "functions from the reference" {
+    assert say("contains('Hello world', 'llo')") == "t"
+    assert say("contains(fromJSON('[\"push\", \"pull_request\"]'), github.event_name)") == "t"
+    assert say("startsWith('Hello world', 'he')") == "t"
+    assert say("endsWith('Hello world', 'LD')") == "t"
+    assert say("format('Hello {0} {1} {2}', 'Mona', 'the', 'Octocat') == 'Hello Mona the Octocat'") == "t"
+    assert say("format('{{Hello {0}!}}', 'Mona') == '{Hello Mona!}'") == "t"
+    assert say("join(fromJSON('[\"bug\",\"help wanted\"]'), ', ') == 'bug, help wanted'") == "t"
+    assert say("case(github.ref == 'refs/heads/main', 'production', 'development') == 'production'") == "t"
+    assert say("fromJSON('{\"a\":{\"b\":[1,2]}}').a.b[1] == 2") == "t"
+}
+
+test "context lookups" {
+    assert say("github.ref == 'refs/heads/main'") == "t"
+    assert say("github['ref_name'] == 'main'") == "t"
+    assert say("GitHub.Event_Name == 'push'") == "t"
+    assert say("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)") == "t"
+    assert say("github.event.pull_request.merged == true") == "f"
+    assert say("github.repository_owner == 'octo-org'") == "t"
+    assert say("inputs.anything") == "f"
+    assert say("needs.build.result == 'success'") == "t"
+    assert say("needs.lint.outputs.x == 'true'") == "f"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability
+test "contexts that a job condition cannot use are refused" {
+    assert say("env.X == '1'") == "!"
+    assert say("matrix.os == 'x'") == "!"
+    assert say("secrets.TOKEN != ''") == "!"
+    assert say("hashFiles('x') != ''") == "!"
+}
+
+test "unknown spreads only where it matters" {
+    assert say("vars.X == 'a'") == "?"
+    assert say("false && vars.X") == "f"
+    assert say("vars.X && false") == "f"
+    assert say("true || vars.X") == "t"
+    assert say("vars.X || true") == "t"
+    assert say("!vars.X") == "?"
+    assert say("contains(vars.X, 'a')") == "?"
+    assert say("needs.build.outputs.docs == 'true'") == "?"
+    assert say("github.triggering_actor == 'me'") == "?"
+}
+
+test "an unknown answer names what is missing" {
+    let r = Reader { src: "vars.A == '1' || (false && vars.B)" }
+    let e = evaluate(mut r, sample())?
+    assert e.missing.len() == 1
+    assert e.missing[0] == "vars.A"
+}
+
+test "values filled in by hand are used" {
+    let c = sample()
+    c.request.known = [actions_view.request.Pair { key: "needs.build.outputs.docs", value: "true" }]
+    assert ask(c, "needs.build.outputs.docs == 'true'") == "t"
+}
+
+test "pull request facts" {
+    let c = sample()
+    c.request.event = "pull_request"
+    c.request.head = "releases/9"
+    c.request.labels = ["bug", "Docs"]
+    c.request.repository = ""
+    assert ask(c, "startsWith(github.head_ref, 'releases/')") == "t"
+    assert ask(c, "contains(github.event.pull_request.labels.*.name, 'docs')") == "t"
+    assert ask(c, "contains(github.event.pull_request.labels.*.name, 'other')") == "f"
+    assert ask(c, "github.event.pull_request.head.repo.full_name == github.repository") == "t"
+    assert ask(c, "github.repository == 'a/b'") == "?"
+    assert ask(c, "github.ref == 'refs/heads/main'") == "f"
+    c.request.fork = true
+    assert ask(c, "github.event.pull_request.head.repo.full_name != github.repository") == "t"
+    assert ask(c, "github.event.pull_request.head.repo.full_name == 'a/b'") == "?"
+}
+
+// https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#inputs-context
+test "manual inputs keep their type" {
+    let c = sample()
+    c.request.event = "workflow_dispatch"
+    c.request.inputs = [actions_view.request.Pair { key: "dry", value: "false" }]
+    c.inputs = [actions_view.context.Given { name: "dry", kind: "boolean", value: .Bool(false) }]
+    assert ask(c, "inputs.dry") == "f"
+    assert ask(c, "github.event.inputs.dry") == "t"
+    assert ask(c, "github.event.inputs.dry == 'false'") == "t"
+}
+
+test "status functions switch off the implied success" {
+    let r = Reader { src: "always() && github.ref == 'x'" }
+    let e = evaluate(mut r, sample())?
+    assert r.status && e.truth == .No
+    let q = Reader { src: "contains('always()', 'a')" }
+    let w = evaluate(mut q, sample())?
+    assert !q.status && w.truth == .Yes
+}
+
+test "shapes" {
+    assert shape("plain") is .Plain
+    assert shape("$${{ a }}") is .Whole(_)
+    assert shape("$${{ a }} && b") is .Mixed
+    assert shape("$${{ a }}\n") is .Mixed
+    assert shape("$${{ a }} $${{ b }}") is .Mixed
+}
+
+test "deep nesting is refused, not a crash" {
+    let s = ""
+    for _i in 0..200 { s.push("(") }
+    assert say(s) == "!"
+}
