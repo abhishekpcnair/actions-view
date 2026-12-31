@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>actions-view: which jobs would run?</title>
+<meta name="description" content="Paste a GitHub Actions workflow, pick an event, and see which jobs and steps would run and why.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23fffefa'/%3E%3Cpath d='M5 2v12M5 8h7' stroke='%2317324d' stroke-width='2' fill='none'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <section class="desk" aria-label="Workflow and event">
+    <header>
+      <h1>actions-view</h1>
+      <p>Paste a GitHub Actions workflow, pick an event, and see which jobs and steps would run and why. Nothing leaves this page.</p>
+    </header>
+
+    <div class="field">
+      <div class="row">
+        <label for="workflow">Workflow file</label>
+        <select id="sample" aria-label="Load an example">
+          <option value="">Load an example</option>
+        </select>
+      </div>
+      <textarea id="workflow" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+    </div>
+
+    <div class="field">
+      <label for="event">What happens</label>
+      <select id="event"></select>
+    </div>
+
+    <form id="facts" autocomplete="off">
+      <div class="field" data-for="schedule"><label for="cron">At</label><select id="cron"></select></div>
+      <div class="field" data-for="workflow_run"><label for="run_name">Workflow that ran</label><input id="run_name"></div>
+      <div class="pair" data-for="push workflow_dispatch create">
+        <div class="field"><label for="ref_kind">To a</label>
+          <select id="ref_kind"><option value="branch">branch</option><option value="tag">tag</option></select></div>
+        <div class="field"><label for="ref_name">Named</label><input id="ref_name" value="main"></div>
+      </div>
+      <div class="pair">
+        <div class="field" data-for="pull_request pull_request_target pull_request_review pull_request_review_comment workflow_run"><label for="head">From branch</label><input id="head" value="feature"></div>
+        <div class="field" data-for="pull_request pull_request_target pull_request_review pull_request_review_comment merge_group"><label for="base">Into branch</label><input id="base" value="main"></div>
+      </div>
+      <div class="field" id="action_box">
+        <label for="action">What was done</label>
+        <select id="action"></select>
+      </div>
+      <div class="field" data-for="repository_dispatch"><label for="custom">Event type</label><input id="custom"></div>
+      <div class="field" id="conclusion_box"><label for="conclusion">It ended with</label>
+        <select id="conclusion"><option>success</option><option>failure</option><option>cancelled</option><option>skipped</option></select></div>
+      <div class="field" data-for="release"><label for="tag">Tag</label><input id="tag" value="v1.0.0"></div>
+      <div class="field" data-for="issue_comment discussion_comment pull_request_review_comment"><label for="comment">Comment</label><input id="comment"></div>
+      <div class="checks">
+        <label data-for="pull_request pull_request_target pull_request_review pull_request_review_comment release"><input type="checkbox" id="draft"> Draft</label>
+        <label data-for="release"><input type="checkbox" id="prerelease"> Pre-release</label>
+        <label data-for="issue_comment"><input type="checkbox" id="on_pull"> On a pull request</label>
+        <label data-for="pull_request pull_request_target pull_request_review pull_request_review_comment"><input type="checkbox" id="fork"> From a fork</label>
+        <label id="merged_box"><input type="checkbox" id="merged"> Merged</label>
+      </div>
+      <div class="field" data-for="pull_request pull_request_target pull_request_review pull_request_review_comment issues issue_comment">
+        <label for="labels">Labels, separated by commas</label><input id="labels">
+      </div>
+      <div class="field" data-for="push pull_request pull_request_target">
+        <label for="files">Changed files, one per line</label>
+        <textarea id="files" rows="3" spellcheck="false" wrap="off"></textarea>
+        <label class="check"><input type="checkbox" id="no_files"> No files changed</label>
+      </div>
+      <div id="inputs" data-for="workflow_dispatch"></div>
+      <details>
+        <summary>Commit, repository and people</summary>
+        <div class="field" data-for="push pull_request"><label for="message">Commit message</label><input id="message"></div>
+        <div class="field"><label for="repository">Repository</label><input id="repository" placeholder="owner/name"></div>
+        <div class="pair">
+          <div class="field"><label for="default_branch">Default branch</label><input id="default_branch" value="main"></div>
+          <div class="field"><label for="actor">Started by</label><input id="actor" placeholder="username"></div>
+        </div>
+        <div class="field" data-for="pull_request pull_request_target pull_request_review pull_request_review_comment issues issue_comment"><label for="number">Issue or pull request number</label><input id="number" value="1" inputmode="numeric"></div>
+      </details>
+    </form>
+  </section>
+
+  <section class="result" aria-label="Result">
+    <div class="verdict" aria-live="polite">
+      <h2 id="headline">Loading</h2>
+      <p id="why"></p>
+    </div>
+    <div id="asks" hidden>
+      <h3>Only GitHub knows these. Fill one in to settle the jobs that wait for it.</h3>
+      <div id="ask_list"></div>
+    </div>
+    <div class="board" id="board"></div>
+    <p class="small">Every job and step that runs is assumed to succeed. Press “Fail it” to see what a failure does to what comes after.</p>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
